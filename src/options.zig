@@ -299,6 +299,11 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
 
     const pw_copy = try arena.dupe(u8, password);
 
+    var resolved_opts = o;
+    resolved_opts.ssl = ssl;
+    resolved_opts.connect_timeout = connect_timeout;
+    resolved_opts.idle_timeout = idle_timeout;
+    resolved_opts.target_session_attrs = target;
     return .{
         .arena = arena_state,
         .hosts = hosts.items,
@@ -309,7 +314,7 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
         .password = pw_copy,
         .application_name = application_name,
         .parameters = o.parameters,
-        .opts = o,
+        .opts = resolved_opts,
     };
 }
 
@@ -326,4 +331,13 @@ test "resolve url" {
     try std.testing.expectEqualStrings("pw@x", r.password);
     try std.testing.expectEqualStrings("mydb", r.database);
     try std.testing.expectEqual(SslMode.require, r.opts.ssl);
+    try std.testing.expectEqual(@as(u64, 30 * std.time.ns_per_s), r.opts.connect_timeout);
+    var configured = try resolve(std.testing.allocator, .{
+        .url = "postgres://alice:pw@host/db?sslmode=disable&connect_timeout=7&idle_timeout=3&target_session_attrs=standby",
+    });
+    defer configured.deinit();
+    try std.testing.expectEqual(SslMode.disable, configured.opts.ssl);
+    try std.testing.expectEqual(@as(u64, 7 * std.time.ns_per_s), configured.opts.connect_timeout);
+    try std.testing.expectEqual(@as(?u64, 3 * std.time.ns_per_s), configured.opts.idle_timeout);
+    try std.testing.expectEqual(TargetSessionAttrs.standby, configured.opts.target_session_attrs);
 }
