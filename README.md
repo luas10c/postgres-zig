@@ -240,7 +240,9 @@ var db = try postgres(io, gpa, .{
 });
 ```
 
-Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor; MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`.
+Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor. O mecanismo channel-binding `SCRAM-SHA-256-PLUS` ainda não é implementado; a conexão negocia `SCRAM-SHA-256` quando oferecido. MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`.
+
+`connect_timeout` limita o estabelecimento de conexões TCP/IP. A API de socket Unix do Zig não expõe timeout de conexão; conexões por socket Unix não recebem esse limite.
 
 ## Tipos PostgreSQL ↔ Zig
 
@@ -287,4 +289,4 @@ docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=password postgres:16-alpine
 
 ## Status
 
-Em desenvolvimento ativo (`0.1.0`). A maior parte da API do postgres.js está implementada e coberta por testes de integração. `subscribe` (replicação lógica) ainda não implementado.
+Em desenvolvimento ativo (`0.2.0`). A maior parte da API do postgres.js está implementada e coberta por testes de integração. `subscribe` (replicação lógica) ainda não implementado.
