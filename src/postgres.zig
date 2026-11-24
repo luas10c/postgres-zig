@@ -474,7 +474,7 @@ pub const Postgres = struct {
             got = i + 1;
         }
         const ready = try c.readMessage();
-        if (ready.tag != conn_mod.back.ready_for_query) return error.ProtocolError;
+        if (ready.tag != conn_mod.back.ready_for_query or ready.data.len != 1) return error.ProtocolError;
         c.tx_status = ready.data[0];
         return results;
     }
@@ -1069,6 +1069,11 @@ pub const CopyReader = struct {
             }
         }
     }
+
+    /// Explicitly abandon the stream by draining it to completion.
+    pub fn close(self: *CopyReader) errors.Error!void {
+        return self.finish();
+    }
 };
 
 pub const Listener = struct {
@@ -1095,6 +1100,23 @@ pub const Listener = struct {
     }
 
     pub fn close(self: *Listener) void {
+        var ident_buf: [160]u8 = undefined;
+        const quoted = qb.quoteIdentInto(&ident_buf, self.channel) catch {
+            self.pg.pool.discard(self.conn);
+            self.pg.gpa.free(self.channel);
+            return;
+        };
+        var sql_buf: [192]u8 = undefined;
+        const sql = std.fmt.bufPrint(&sql_buf, "UNLISTEN {s}", .{quoted}) catch {
+            self.pg.pool.discard(self.conn);
+            self.pg.gpa.free(self.channel);
+            return;
+        };
+        self.conn.execSimple(sql, .{}) catch {
+            self.pg.pool.discard(self.conn);
+            self.pg.gpa.free(self.channel);
+            return;
+        };
         self.pg.pool.release(self.conn);
         self.pg.gpa.free(self.channel);
     }

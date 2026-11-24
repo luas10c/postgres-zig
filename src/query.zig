@@ -513,6 +513,11 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
         .raw => try ctx.sql.appendSlice(ctx.gpa, arg.sql),
         .frag => try renderSegs(ctx, T.Parts, arg.args),
         .value_list => {
+            switch (@typeInfo(@TypeOf(arg.elems))) {
+                .pointer => if (arg.elems.len == 0) return error.InvalidQuery,
+                .@"struct" => |info| if (info.fields.len == 0) return error.InvalidQuery,
+                else => unreachable,
+            }
             try ctx.sql.append(ctx.gpa, '(');
             const E = @TypeOf(arg.elems);
             switch (@typeInfo(E)) {
@@ -545,6 +550,7 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
         .insert => {
             const Obj = @TypeOf(arg.obj);
             const Cols = T.Cols;
+            if (comptime colCount(Cols, Obj) == 0) @compileError("insert requires at least one column");
             try ctx.sql.append(ctx.gpa, '(');
             inline for (0..comptime colCount(Cols, Obj)) |i| {
                 if (i != 0) try ctx.sql.append(ctx.gpa, ',');
@@ -562,8 +568,10 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
             try ctx.sql.append(ctx.gpa, ')');
         },
         .insert_many => {
+            if (arg.rows.len == 0) return error.InvalidQuery;
             const Row = @typeInfo(@TypeOf(arg.rows)).pointer.child;
             const Cols = T.Cols;
+            if (comptime colCount(Cols, Row) == 0) @compileError("insertMany requires at least one column");
             try ctx.sql.append(ctx.gpa, '(');
             inline for (0..comptime colCount(Cols, Row)) |i| {
                 if (i != 0) try ctx.sql.append(ctx.gpa, ',');
@@ -587,6 +595,7 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
         .update => {
             const Obj = @TypeOf(arg.obj);
             const Cols = T.Cols;
+            if (comptime colCount(Cols, Obj) == 0) @compileError("update requires at least one column");
             inline for (0..comptime colCount(Cols, Obj)) |i| {
                 if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                 try ctx.sql.appendSlice(ctx.gpa, comptime comptimeQuoteIdent(colName(Cols, Obj, i)));
