@@ -25,7 +25,7 @@
 //! }
 //! ```
 //!
-//! Security model highlights (PLANING.md §13):
+//! Security model highlights:
 //!   * query strings must be comptime — runtime SQL cannot enter the main API;
 //!   * interpolated values always become binary protocol parameters ($n);
 //!   * dynamic identifiers go through `pg.ident` (validated + quoted);

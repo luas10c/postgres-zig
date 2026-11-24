@@ -297,12 +297,44 @@ pub const Conn = struct {
     last_result_formats: [max_cached_columns]u8 = undefined,
     /// How many formats the last Bind requested (0 = all text).
     last_exec_format_len: usize = 0,
-    cache_clock: u32 = 0,
+    cache_clock: u64 = 0,
     cache_len: usize = 0,
-
     created_at_ns: i128 = 0,
     lifetime_limit_ns: ?u64 = null,
     idle_deadline_ns: ?i128 = null,
+
+    fn tickCache(c: *Conn) void {
+        if (c.cache_clock == std.math.maxInt(u64)) {
+            var oldest: u64 = std.math.maxInt(u64);
+            for (c.cache[0..c.cache_len]) |slot| {
+                if (slot) |entry| oldest = @min(oldest, entry.lru);
+            }
+            if (oldest > 1 and oldest != std.math.maxInt(u64)) {
+                for (c.cache[0..c.cache_len]) |*slot| {
+                    if (slot.*) |*entry| entry.lru -= oldest - 1;
+                }
+                c.cache_clock -= oldest - 1;
+            } else {
+                // Preserve ordering while compacting the bounded cache.
+                var order: [max_statement_cache]*CacheEntry = undefined;
+                var n: usize = 0;
+                for (c.cache[0..c.cache_len]) |*slot| {
+                    if (slot.*) |*entry| {
+                        var pos = n;
+                        while (pos > 0 and order[pos - 1].lru > entry.lru) : (pos -= 1) {
+                            order[pos] = order[pos - 1];
+                        }
+                        order[pos] = entry;
+                        n += 1;
+                    }
+                }
+                for (order[0..n], 0..) |entry, i| entry.lru = @intCast(i + 1);
+                c.cache_clock = @intCast(n + 1);
+            }
+        } else {
+            c.cache_clock += 1;
+        }
+    }
 
     pub fn open(ctx: *const ConnCtx, host_idx: usize) errors.Error!*Conn {
         const gpa = ctx.gpa;
@@ -375,11 +407,16 @@ pub const Conn = struct {
         c.rememberHost(host);
 
         const stream = blk: {
+            const timeout = std.Io.Timeout{ .duration = std.Io.Duration.fromNanoseconds(@intCast(r.opts.connect_timeout)) };
             if (std.Io.net.IpAddress.parse(host, port)) |addr| {
-                break :blk std.Io.net.IpAddress.connect(&addr, c.io, .{ .mode = .stream }) catch return error.ConnectFailed;
+                break :blk std.Io.net.IpAddress.connect(&addr, c.io, .{ .mode = .stream, .timeout = timeout }) catch |e| switch (e) {
+                    error.Timeout => return error.ConnectTimeout,
+                    else => return error.ConnectFailed,
+                };
             } else |_| {}
             const hn = std.Io.net.HostName.init(host) catch return error.InvalidUrl;
-            break :blk std.Io.net.HostName.connect(hn, c.io, port, .{ .mode = .stream }) catch |e| switch (e) {
+            break :blk std.Io.net.HostName.connect(hn, c.io, port, .{ .mode = .stream, .timeout = timeout }) catch |e| switch (e) {
+                error.Timeout => return error.ConnectTimeout,
                 error.UnknownHostName => return error.UnknownHostName,
                 else => return error.ConnectFailed,
             };
@@ -541,6 +578,7 @@ pub const Conn = struct {
                 back.notice_response => c.dispatchNotice(msg.data),
                 back.negotiate_protocol_version => {},
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     return;
                 },
@@ -718,6 +756,7 @@ pub const Conn = struct {
             const msg = try c.readMessage();
             switch (msg.tag) {
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     return;
                 },
@@ -729,6 +768,10 @@ pub const Conn = struct {
             guard += 1;
             if (guard > 10_000_000) return error.ProtocolError;
         }
+    }
+
+    fn isTxStatus(status: u8) bool {
+        return status == 'I' or status == 'T' or status == 'E';
     }
 
     /// Finish COPY IN: CopyDone + Sync in one flush, then read the server's
@@ -756,6 +799,7 @@ pub const Conn = struct {
                 back.error_response => result = c.raiseError(msg.data),
                 back.notice_response => c.dispatchNotice(msg.data),
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     if (result) |e| return e;
                     return count;
@@ -782,6 +826,7 @@ pub const Conn = struct {
                 back.error_response => result = c.raiseError(msg.data),
                 back.notice_response => c.dispatchNotice(msg.data),
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     if (result) |e| return e;
                     return;
@@ -807,6 +852,7 @@ pub const Conn = struct {
                 back.error_response => result = c.raiseError(msg.data),
                 back.notice_response => c.dispatchNotice(msg.data),
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     return result.?;
                 },
@@ -896,7 +942,7 @@ pub const Conn = struct {
                     }
                 }
                 if (match) {
-                    c.cache_clock += 1;
+                    c.tickCache();
                     entry.lru = c.cache_clock;
                     return entry;
                 }
@@ -911,7 +957,7 @@ pub const Conn = struct {
 
     fn cacheInsert(c: *Conn, name: []const u8, oids: []const u32) void {
         if (name.len != 20 or oids.len > max_cached_params) return;
-        c.cache_clock += 1;
+        c.tickCache();
         if (c.cacheFind(name, oids)) |existing| {
             existing.lru = c.cache_clock;
             if (c.last_result_overflow) {
@@ -1291,6 +1337,7 @@ pub const Conn = struct {
             switch (msg.tag) {
                 back.error_response => return c.raiseError(msg.data),
                 back.ready_for_query => {
+                    if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
                     return;
                 },
@@ -1406,8 +1453,8 @@ pub const Conn = struct {
             .none => {},
             .rows => |s| {
                 if (s.columns.items.len == 0) return error.ProtocolError;
+                if (data.len > s.max_bytes -| s.bytes) return error.ResultTooLarge;
                 s.bytes += data.len;
-                if (s.bytes > s.max_bytes) return error.ResultTooLarge;
                 const values = try parseDataRow(c, data, s.columns.items, s.values.allocator(), raw, formats);
                 try s.rows.append(s.arena, .{ .values = values, .columns = s.columns.items });
             },
@@ -1423,6 +1470,7 @@ pub const Conn = struct {
 
     fn handleCommandComplete(c: *Conn, data: []const u8, sink: RowSink) errors.Error!void {
         _ = c;
+        if (data.len == 0) return error.ProtocolError;
         switch (sink) {
             .none => {},
             .rows => |s| {
@@ -1467,6 +1515,7 @@ pub const Conn = struct {
                 .attnum = attnum,
             });
         }
+        if (i != data.len) return error.ProtocolError;
     }
 
     fn parseDataRow(c: *Conn, data: []const u8, columns: []const Column, arena: std.mem.Allocator, raw: bool, formats: ?[]const u8) errors.Error![]Value {
@@ -1487,7 +1536,7 @@ pub const Conn = struct {
                 continue;
             }
             const l: usize = @intCast(len);
-            if (i + l > data.len) return error.ProtocolError;
+            if (l > data.len - i) return error.ProtocolError;
             const bytes = data[i .. i + l];
             i += l;
             const is_bin = if (formats) |f| (k < f.len and f[k] == 1) else false;
@@ -1501,6 +1550,7 @@ pub const Conn = struct {
             else
                 try types.decodeText(arena, columns[k], bytes);
         }
+        if (i != data.len) return error.ProtocolError;
         return values;
     }
 };

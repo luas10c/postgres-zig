@@ -120,6 +120,29 @@ pub const Pool = struct {
         }
 
         var last_err: errors.Error = error.ConnectFailed;
+        if (attrs == .prefer_standby) {
+            for (0..r.hosts.len) |i| {
+                const c = conn_mod.Conn.open(p.conn_ctx, i) catch |e| {
+                    last_err = e;
+                    continue;
+                };
+                if (isStandby(c)) return c;
+                c.close();
+            }
+            // No standby was reachable; retry hosts in normal order and accept
+            // either role as the documented preference fallback.
+            for (0..r.hosts.len) |i| {
+                const c = conn_mod.Conn.open(p.conn_ctx, i) catch |e| {
+                    last_err = e;
+                    continue;
+                };
+                if (checkSessionAttrs(c, .any)) return c else |e| {
+                    c.close();
+                    last_err = e;
+                }
+            }
+            return last_err;
+        }
         for (0..r.hosts.len) |i| {
             const c = conn_mod.Conn.open(p.conn_ctx, i) catch |e| {
                 last_err = e;
@@ -150,16 +173,26 @@ pub const Pool = struct {
                 if (attrs == .read_write and ro) return error.ConnectFailed;
                 if (attrs == .read_only and !ro) return error.ConnectFailed;
             },
-            .primary, .standby, .prefer_standby => {
-                try c.execSimple("select pg_is_in_recovery()", .{ .sink = .{ .rows = &sink } });
-                const rec = sink.rows.items.len > 0 and
-                    sink.rows.items[0].values.len > 0 and
-                    sink.rows.items[0].values[0] == .bool_ and
-                    sink.rows.items[0].values[0].bool_;
+            .primary, .standby => {
+                const rec = try recoveryStatus(c, &sink);
                 if (attrs == .primary and rec) return error.ConnectFailed;
                 if (attrs == .standby and !rec) return error.ConnectFailed;
             },
+            .prefer_standby => {},
         }
+    }
+
+    fn recoveryStatus(c: *Conn, sink: *conn_mod.RowsSink) errors.Error!bool {
+        try c.execSimple("select pg_is_in_recovery()", .{ .sink = .{ .rows = sink } });
+        return sink.rows.items.len > 0 and
+            sink.rows.items[0].values.len > 0 and
+            sink.rows.items[0].values[0] == .bool_ and
+            sink.rows.items[0].values[0].bool_;
+    }
+
+    fn isStandby(c: *Conn) bool {
+        var sink = conn_mod.RowsSink.init(c.diag_arena.allocator(), c.ctx.max_result_bytes);
+        return (recoveryStatus(c, &sink) catch return false);
     }
 
     /// Graceful shutdown: reject new queries, wait `timeout_ns` for
