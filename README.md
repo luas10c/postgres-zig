@@ -7,7 +7,7 @@ Driver PostgreSQL completo para Zig, inspirado no [postgres.js](https://github.c
 - **Protocolo binário**, prepared statements com cache, pool de conexões
 - Transações, cursors, `COPY`, `LISTEN/NOTIFY`, pipeline, tipos customizados
 
-Requer **Zig 0.16+** e **PostgreSQL 13+**.
+Requer **Zig 0.17.1+** e **PostgreSQL 13+**, com suporte ao **18+** (protocolo 3.2, chave de cancelamento variável) e ao **19+** (tipo `oid8`) — downgrade automático para o protocolo 3.0 em servidores 13–17, testado contra 16, 18 e 19.
 
 ## Instalação
 
@@ -240,7 +240,7 @@ var db = try postgres(io, gpa, .{
 });
 ```
 
-Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor. O mecanismo channel-binding `SCRAM-SHA-256-PLUS` ainda não é implementado; a conexão negocia `SCRAM-SHA-256` quando oferecido. MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`.
+Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor. O mecanismo channel-binding `SCRAM-SHA-256-PLUS` ainda não é implementado; a conexão negocia `SCRAM-SHA-256` quando oferecido. Autenticação OAuth (PG17+) não é implementada. A seleção de certificado por SNI no servidor (PG19+) só funciona com `sslmode=require`/`verify_full` — a API TLS do Zig acopla o SNI à verificação de hostname, ausente em `prefer`/`verify_ca`. MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`.
 
 `connect_timeout` limita o estabelecimento de conexões TCP/IP. A API de socket Unix do Zig não expõe timeout de conexão; conexões por socket Unix não recebem esse limite.
 
@@ -255,7 +255,8 @@ Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostnam
 | bytea | `[]const u8` | `pg.bytea(b)` |
 | date/time/timestamp/timestamptz | `pg.Date/Time/Timestamp` (ou texto original) | `pg.Date/Time/Timestamp` |
 | uuid | `[16]u8` | `[16]u8` |
-| arrays (`int[]`, `text[]`…) | slices (`[]?i64`, `[]const []const u8`) | slices |
+| oid8 (PG 19+) | `u64` (`Value.uint`) | `pg.typed(v, pg.types.oid.oid8)` (faixa u64 completa) |
+| arrays (`int[]`, `text[]`, `oid8[]`…) | slices (`[]?i64`, `[]const []const u8`, `[]u64`) | slices (`oid8[]` via `pg.typed(v, pg.types.oid._oid8)`) |
 | NULL | `?T` | `null` / `?T` |
 
 `row.get([]const u8, col)` só funciona quando o valor é texto. Para ler um valor
@@ -284,9 +285,9 @@ zig build test-integration  # contra PostgreSQL local
 Integração usa `postgres://postgres:password@localhost:5432/postgres` por padrão (ou `PG_URL`):
 
 ```sh
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=password postgres:16-alpine
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=password postgres:19-alpine
 ```
 
 ## Status
 
-Em desenvolvimento ativo (`0.2.0`). A maior parte da API do postgres.js está implementada e coberta por testes de integração. `subscribe` (replicação lógica) ainda não implementado.
+Em desenvolvimento ativo (`0.2.0`). A maior parte da API do postgres.js está implementada e coberta por testes de integração (validados contra PostgreSQL 16, 18 e 19). `subscribe` (replicação lógica) ainda não implementado.

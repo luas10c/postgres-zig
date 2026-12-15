@@ -1,5 +1,3 @@
-//! Codec/civil-date unit tests — no database required.
-
 const std = @import("std");
 const postgres = @import("postgres-zig");
 const types = postgres.types;
@@ -81,13 +79,11 @@ test "coerce accepts text wire values for int/bool/float" {
     try std.testing.expectEqual(false, try coerce(bool, .{ .text = "f" }));
     try std.testing.expectEqual(false, try coerce(bool, .{ .text = "0" }));
 
-    // unparseable text is a value error, not a type error
     try std.testing.expectError(error.InvalidValue, coerce(i32, .{ .text = "hello" }));
     try std.testing.expectError(error.InvalidValue, coerce(bool, .{ .text = "maybe" }));
-    // out of range stays a type error, and other kinds are still rejected
     try std.testing.expectError(error.TypeMismatch, coerce(i16, .{ .int = 40000 }));
     try std.testing.expectError(error.TypeMismatch, coerce(i32, .{ .bool_ = true }));
-    try std.testing.expectError(error.TypeMismatch, coerce(i32, .{ .uuid = [_]u8{0} ** 16 }));
+    try std.testing.expectError(error.TypeMismatch, coerce(i32, .{ .uuid = @as([16]u8, @splat(0)) }));
 }
 
 test "valueToText renders every scalar the way PostgreSQL does" {
@@ -114,7 +110,6 @@ test "valueToText renders every scalar the way PostgreSQL does" {
     try std.testing.expectEqualStrings("2026-09-23 18:53:00.5", try valueToText(.{ .timestamp = .{ .usec = ts_usec } }, &buf));
     try std.testing.expectEqualStrings("2026-09-23 18:53:00.5+00", try valueToText(.{ .timestamptz = .{ .usec = ts_usec } }, &buf));
 
-    // unsupported / NULL have no text form through this API
     try std.testing.expectError(error.TypeMismatch, valueToText(.null_, &buf));
     try std.testing.expectError(error.TypeMismatch, valueToText(.{ .array = .{ .elems = &.{}, .elem_oid = 23 } }, &buf));
     try std.testing.expectError(error.WriteFailed, valueToText(.{ .text = "0123456789" }, buf[0..4]));

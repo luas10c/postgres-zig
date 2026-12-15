@@ -1,12 +1,3 @@
-//! Integration tests — run against a live PostgreSQL:
-//!   zig build test-integration
-//!
-//! Connection: PG_URL env var, or defaults to the local docker container
-//! (postgres:password@localhost:5432). Tests are SKIPPED (not failed) when
-//! no server is reachable.
-//!
-//! Everything runs inside a dedicated `pgz_test` schema — no user data is touched.
-
 const std = @import("std");
 const postgres_mod = @import("postgres-zig");
 const postgres = postgres_mod.connect;
@@ -50,7 +41,6 @@ test {
 
     std.debug.print("\n== postgres-zig integration @ {s} ==\n", .{url()});
 
-    // setup: dedicated schema -------------------------------------------
     {
         var res = try db.unsafe(
             \\create schema if not exists pgz_test;
@@ -73,7 +63,6 @@ test {
         res.deinit();
     }
 
-    // comptime query + params + returning ----------------------------------
     {
         var ins = try db.query(
             "insert into pgz_test.users (name, age) values ({}, {}) returning id, name, age",
@@ -89,7 +78,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP to-user"});
-    // .to(User) comptime decode -------------------------------------------
     {
         var res = try db.query("select id, name, age from pgz_test.users where age > {}", .{18});
         defer res.deinit();
@@ -101,7 +89,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP null"});
-    // null handling ---------------------------------------------------------
     {
         var res = try db.query(
             "insert into pgz_test.users (name, age) values ({}, {}) returning age",
@@ -113,7 +100,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP types"});
-    // types battery -----------------------------------------------------------
     {
         var res = try db.query(
             \\select
@@ -145,33 +131,28 @@ test {
         try std.testing.expectEqualStrings("{\"a\": 1}", try row.get([]const u8, "js"));
         try std.testing.expectEqualStrings("01:02:03", try row.get([]const u8, "tm"));
 
-        // date decode
         const date = try row.get(postgres_mod.Date, "d");
         const civil = postgres_mod.civilFromDays(date.days + postgres_mod.types.days_from_1970_to_2000);
         try std.testing.expectEqual(@as(i32, 2026), civil.y);
         try std.testing.expectEqual(@as(u8, 9), civil.m);
         try std.testing.expectEqual(@as(u8, 23), civil.d);
 
-        // timestamp decode
         const ts = try row.get(postgres_mod.Timestamp, "ts");
         const c2 = postgres_mod.civilFromDays(@intCast(@divFloor(ts.usec, 86_400 * std.time.us_per_s) + postgres_mod.types.days_from_1970_to_2000));
         try std.testing.expectEqual(@as(i32, 2026), c2.y);
 
-        // int array
         const arr = try row.get([]?i64, "arr");
         try std.testing.expectEqual(@as(usize, 4), arr.len);
         try std.testing.expectEqual(@as(i64, 1), arr[0].?);
         try std.testing.expectEqual(@as(?i64, null), arr[2]);
         try std.testing.expectEqual(@as(i64, 4), arr[3].?);
 
-        // text array
         const tarr = try row.get([]const []const u8, "tarr");
         try std.testing.expectEqual(@as(usize, 2), tarr.len);
         try std.testing.expectEqualStrings("x", tarr[0]);
     }
 
     std.debug.print("{s}\n", .{"STEP binary-params"});
-    // binary params: arrays, json, timestamps ------------------------------------
     {
         var res = try db.query(
             "insert into pgz_test.users (name, age, meta, tags, nums) values ({}, {}, {}, {}, {}) returning id",
@@ -192,7 +173,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP frags"});
-    // fragments + helpers ----------------------------------------------------------
     {
         const older_than = postgres_mod.frag("and age > {}", .{1});
         var res = try db.query(
@@ -233,7 +213,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP tx"});
-    // transactions + savepoints ------------------------------------------------------
     {
         var tx = try db.begin("");
         errdefer tx.rollback() catch {};
@@ -252,7 +231,6 @@ test {
         defer res2.deinit();
         try std.testing.expectEqual(@as(i64, 0), try res2.first().?.get(i64, "c"));
 
-        // auto-rollback on error via beginFn
         const Failer = struct {
             fn run(_: void, txn: *postgres_mod.Tx) !void {
                 _ = try txn.query("insert into pgz_test.users (name, age) values ({}, {})", .{ "Rolled", 1 });
@@ -266,7 +244,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP errors"});
-    // error handling: PgError + diagnostics --------------------------------------------
     {
         const bad = db.query("select * from pgz_test.nope", .{});
         try std.testing.expectError(error.PgError, bad);
@@ -275,14 +252,12 @@ test {
         try std.testing.expect(std.mem.indexOf(u8, d.message, "pgz_test.nope") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.query, "pgz_test.nope") != null);
 
-        // connection is healthy afterwards
         var ok = try db.query("select 1 as x", .{});
         defer ok.deinit();
         try std.testing.expectEqual(@as(i64, 1), try ok.first().?.get(i64, "x"));
     }
 
     std.debug.print("{s}\n", .{"STEP cursor"});
-    // cursor ----------------------------------------------------------------------------
     {
         var cur = try db.cursor(10, "select id from pgz_test.users order by id", .{});
         var total: usize = 0;
@@ -292,13 +267,10 @@ test {
         try cur.close();
         try std.testing.expect(total >= 4);
 
-        // early close (sql.CLOSE)
         var cur2 = try db.cursor(1, "select id from pgz_test.users order by id", .{});
         _ = try cur2.next();
         try cur2.close();
 
-        // multiple batches: the portal is resumed, so the column metadata and
-        // the result formats must be reused (the server repeats neither)
         {
             var cur3 = try db.cursor(2, "select g as n, true as b, 'x' as t from generate_series(1, 5) g", .{});
             var batches: usize = 0;
@@ -324,7 +296,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP foreach"});
-    // forEach streaming ------------------------------------------------------------------
     {
         var count: usize = 0;
         try db.forEach(
@@ -342,7 +313,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP copy"});
-    // COPY in/out ------------------------------------------------------------------------
     {
         var w = try db.writable("copy pgz_test.copytest from stdin", .{});
         try w.writeAll("Alice\t30\nBob\t25\n");
@@ -359,7 +329,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP pipeline"});
-    // pipeline ----------------------------------------------------------------------------
     {
         const results = try db.pipeline(.{
             .{ "select 1 as x", .{} },
@@ -374,10 +343,20 @@ test {
         try std.testing.expectEqual(@as(i64, 1), try results[0].first().?.get(i64, "x"));
         try std.testing.expectEqual(@as(i64, 2), try results[2].first().?.get(i64, "y"));
         try std.testing.expect(results[1].first() != null);
+
+        const dyn = try db.pipeline(.{
+            .{ "select {} as a", .{postgres_mod.frag("1", .{})} },
+            .{ "select {} as b", .{postgres_mod.frag("2", .{})} },
+        });
+        defer {
+            for (dyn) |*r| r.deinit();
+            gpa.free(dyn);
+        }
+        try std.testing.expectEqual(@as(i64, 1), try dyn[0].first().?.get(i64, "a"));
+        try std.testing.expectEqual(@as(i64, 2), try dyn[1].first().?.get(i64, "b"));
     }
 
     std.debug.print("{s}\n", .{"STEP describe"});
-    // describe ------------------------------------------------------------------------------
     {
         var d = try db.describe("select id, name from pgz_test.users where id = {}", .{@as(i64, 1)});
         defer d.deinit();
@@ -388,7 +367,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP simple"});
-    // simple multi-statement -----------------------------------------------------------------
     {
         var res = try db.simple("select 1 as a; select 2 as b");
         defer res.deinit();
@@ -396,7 +374,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP reuse"});
-    // prepared statement reuse (cache hit path) -----------------------------------------------
     {
         for (0..10) |i| {
             var res = try db.query("select {}::int8 as v", .{@as(i64, @intCast(i))});
@@ -406,7 +383,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP concurrency"});
-    // concurrency: pool with multiple threads ---------------------------------------------------
     {
         const Worker = struct {
             fn run(pdb: *postgres_mod.Postgres) void {
@@ -424,7 +400,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP listen"});
-    // listen/notify ------------------------------------------------------------------------------
     {
         var l = try db.listen("pgz_chan");
         _ = try db.notify("pgz_chan", "{\"hello\":\"world\"}");
@@ -435,14 +410,12 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP injection"});
-    // sql injection: payloads arrive as parameters, never as SQL -----------------------------------
     {
         var res = try db.query("select {}::text as t", .{"'; drop table x; --"});
         defer res.deinit();
         try std.testing.expectEqualStrings("'; drop table x; --", try res.first().?.get([]const u8, "t"));
     }
 
-    // max_result_bytes guard ------------------------------------------------------
     {
         var small = try connectDb(io, gpa);
         small.max_result_bytes = 64;
@@ -454,8 +427,6 @@ test {
     }
 
     std.debug.print("{s}\n", .{"STEP result formats"});
-    // first execution (text results) and cached execution (binary results)
-    // must decode to the same values, in both first-exec modes
     {
         inline for (.{ false, true }) |binary_first| {
             const tag = if (binary_first) "binary_first_exec" else "default      ";
@@ -484,7 +455,6 @@ test {
                 try std.testing.expect(res.rows.len == 1);
                 try std.testing.expectEqual(@as(usize, 7), row.columns.len);
 
-                // every value must come back typed, whatever the wire format was
                 try std.testing.expectEqual(@as(i16, -300), try row.getAt(i16, 0));
                 try std.testing.expectEqual(@as(i32, 123456), try row.getAt(i32, 1));
                 try std.testing.expectEqual(@as(i64, -9007199254740993), try row.getAt(i64, 2));
@@ -493,13 +463,10 @@ test {
                 try std.testing.expectEqualStrings("hello", try row.getAt([]const u8, 5));
                 try std.testing.expectEqual(@as(?i32, null), try row.getAt(?i32, 6));
 
-                // named lookup, optionals and genuine mismatches still behave
                 try std.testing.expectEqual(@as(i32, 123456), try row.get(i32, "b"));
                 try std.testing.expectEqual(@as(?i16, -300), try row.get(?i16, "a"));
                 try std.testing.expectError(error.TypeMismatch, row.getAt(i32, 4));
-                // unparseable text for an int target, int for a bool target
                 try std.testing.expectError(error.InvalidValue, row.getAt(i32, 5));
-                // an int that does not fit must not silently wrap
                 try std.testing.expectError(error.TypeMismatch, row.getAt(i16, 2));
                 try std.testing.expectError(error.TypeMismatch, row.getAt(bool, 1));
                 std.debug.print("  {s} {s} exec: ok\n", .{ tag, label });
@@ -508,8 +475,6 @@ test {
     }
 
     {
-        // big ids (Discord snowflakes): int8 read as i64/u64 and as text,
-        // on the first (text) and the cached (binary) execution
         const snow = "1098316516774129684";
         inline for (.{ false, true }) |binary_first| {
             var conn = postgres(io, gpa, .{
@@ -548,8 +513,6 @@ test {
                 try std.testing.expectEqualStrings("550e8400-e29b-41d4-a716-446655440000", try row.getText(&b3, "u"));
                 try std.testing.expectEqualStrings("t", try row.getText(&b4, "b"));
 
-                // uuid: [16]u8 read works on both wire formats, and its text
-                // rendering must agree with the decoded value
                 const u = try row.get([16]u8, "u");
                 var ubuf: [48]u8 = undefined;
                 var ubuf2: [48]u8 = undefined;
@@ -557,9 +520,69 @@ test {
                     try row.getText(&ubuf, "u"),
                     try types.valueToText(.{ .uuid = u }, &ubuf2),
                 );
-                // reading a uuid as int is still a type error
                 try std.testing.expectError(error.TypeMismatch, row.getAt(i32, 2));
             }
+        }
+    }
+
+    std.debug.print("{s}\n", .{"STEP stmt-oids and timeout"});
+    {
+        var r1 = try db.query("select {} as v", .{@as(i64, 5)});
+        defer r1.deinit();
+        try std.testing.expectEqual(@as(i64, 5), try r1.first().?.get(i64, "v"));
+        var r2 = try db.query("select {} as v", .{@as(i32, 7)});
+        defer r2.deinit();
+        try std.testing.expectEqual(@as(i32, 7), try r2.first().?.get(i32, "v"));
+
+        var r3 = try db.queryOpts("select {} as v", .{@as(i64, 9)}, .{ .prepare = false });
+        defer r3.deinit();
+        try std.testing.expectEqual(@as(i64, 9), try r3.first().?.get(i64, "v"));
+        var r4 = try db.queryOpts("select {} as v", .{@as(i32, 11)}, .{ .prepare = false });
+        defer r4.deinit();
+        try std.testing.expectEqual(@as(i32, 11), try r4.first().?.get(i32, "v"));
+    }
+    {
+        const t0 = std.Io.Timestamp.now(io, .real).nanoseconds;
+        try std.testing.expectError(error.Timeout, db.queryOpts("select pg_sleep(5)", .{}, .{ .timeout_ns = 200 * std.time.ns_per_ms }));
+        const elapsed = std.Io.Timestamp.now(io, .real).nanoseconds - t0;
+        try std.testing.expect(elapsed < 4 * std.time.ns_per_s);
+        var r = try db.query("select 1 as x", .{});
+        defer r.deinit();
+        try std.testing.expectEqual(@as(i64, 1), try r.first().?.get(i64, "x"));
+    }
+
+    {
+        var ver_res = try db.query("select current_setting('server_version_num')::int as v", .{});
+        defer ver_res.deinit();
+        const version_num = try ver_res.first().?.get(i32, "v");
+        std.debug.print("STEP protocol (server_version_num={d})\n", .{version_num});
+        if (version_num >= 180000) {
+            try std.testing.expectEqual(@as(usize, 32), ver_res.state.secret.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 4), ver_res.state.secret.len);
+        }
+        if (version_num >= 190000) {
+            std.debug.print("{s}\n", .{"STEP oid8 (PG19+)"});
+            const max: u64 = std.math.maxInt(u64);
+
+            var res = try db.query("select {} as v", .{postgres_mod.typed(max, types.oid.oid8)});
+            defer res.deinit();
+            const row = res.first().?;
+            try std.testing.expectEqual(max, try row.get(u64, "v"));
+            var buf: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("18446744073709551615", try row.getText(&buf, "v"));
+            try std.testing.expectError(error.TypeMismatch, row.get(i64, "v"));
+
+            var res2 = try db.query("select '18446744073709551615'::oid8 as v", .{});
+            defer res2.deinit();
+            try std.testing.expectEqual(max, try res2.first().?.get(u64, "v"));
+
+            const arr = [_]u64{ max, 0, 42 };
+            var res3 = try db.query("select {} as v_arr", .{postgres_mod.typed(arr[0..], types.oid._oid8)});
+            defer res3.deinit();
+            const vals = try res3.first().?.get([]u64, "v_arr");
+            defer std.heap.page_allocator.free(vals);
+            try std.testing.expectEqualSlices(u64, &arr, vals);
         }
     }
 

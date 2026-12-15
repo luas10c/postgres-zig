@@ -1,5 +1,3 @@
-//! Query-rendering unit tests — no database required.
-
 const std = @import("std");
 const postgres = @import("postgres-zig");
 const qb = postgres.query;
@@ -30,13 +28,11 @@ test "segments unescape braces" {
 }
 
 test "ident quoting adversarial" {
-    // empty parts and control characters are rejected outright
     try std.testing.expectError(error.InvalidIdent, ident(""));
     try std.testing.expectError(error.InvalidIdent, ident("a\x00b"));
     try std.testing.expectError(error.InvalidIdent, ident("a\nb"));
     try std.testing.expectError(error.InvalidIdent, ident("schema."));
 
-    // anything else is quoted, so it cannot escape the identifier
     const nasty = try ident("users; drop table x");
     try std.testing.expectEqualStrings("\"users; drop table x\"", nasty.quoted());
     try std.testing.expectEqualStrings("\"a\"\"b\"", (try ident("a\"b")).quoted());

@@ -37,8 +37,6 @@ pub const Pool = struct {
         p.idle.deinit(p.gpa);
     }
 
-    /// Acquire a connection. Opens new connections lazily (up to `max`),
-    /// then waits (FIFO) until one is released.
     pub fn acquire(p: *Pool) errors.Error!*Conn {
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
@@ -76,8 +74,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Return a connection to the pool (or destroy it if it expired /
-    /// the pool is closing / idle timeout would kill it immediately).
     pub fn release(p: *Pool, c: *Conn) void {
         p.mutex.lockUncancelable(p.io);
         if (p.closing or c.isExpired()) {
@@ -100,7 +96,6 @@ pub const Pool = struct {
         p.mutex.unlock(p.io);
     }
 
-    /// Drop a connection without returning it (errors, forced close).
     pub fn discard(p: *Pool, c: *Conn) void {
         p.mutex.lockUncancelable(p.io);
         p.total -= 1;
@@ -129,8 +124,6 @@ pub const Pool = struct {
                 if (isStandby(c)) return c;
                 c.close();
             }
-            // No standby was reachable; retry hosts in normal order and accept
-            // either role as the documented preference fallback.
             for (0..r.hosts.len) |i| {
                 const c = conn_mod.Conn.open(p.conn_ctx, i) catch |e| {
                     last_err = e;
@@ -195,8 +188,6 @@ pub const Pool = struct {
         return (recoveryStatus(c, &sink) catch return false);
     }
 
-    /// Graceful shutdown: reject new queries, wait `timeout_ns` for
-    /// in-flight work, then report `error.ConnectionDestroyed` if still busy.
     pub fn end(p: *Pool, timeout_ns: ?u64) errors.Error!void {
         p.mutex.lockUncancelable(p.io);
         p.closing = true;

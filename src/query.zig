@@ -27,7 +27,6 @@ fn comptimeIntDigits(comptime n: usize) []const u8 {
     }
 }
 
-/// Comptime: count `{}` placeholders (honoring `{{`/`}}` escapes).
 pub fn countPlaceholders(comptime q: []const u8) usize {
     comptime {
         @setEvalBranchQuota(20000);
@@ -57,7 +56,6 @@ pub fn countPlaceholders(comptime q: []const u8) usize {
     }
 }
 
-/// Comptime: segments with UNESCAPED literal text (`{{` → `{`).
 fn buildSegs(comptime q: []const u8) []const Seg {
     comptime {
         @setEvalBranchQuota(50000);
@@ -120,17 +118,16 @@ fn buildSegs(comptime q: []const u8) []const Seg {
     }
 }
 
-/// Comptime segments for (query, args) with placeholder/arity validation.
 pub fn segsFor(comptime q: []const u8, comptime Args: type) []const Seg {
     comptime {
         const n = countPlaceholders(q);
         if (n > max_params) @compileError("query exceeds 65534 parameters");
         const info = @typeInfo(Args);
         if (info != .@"struct") @compileError("query arguments must be a tuple");
-        const fields = info.@"struct".fields;
-        if (fields.len != n) {
+        const n_fields = info.@"struct".field_names.len;
+        if (n_fields != n) {
             @compileError("query has " ++ comptimeIntDigits(n) ++
-                " placeholder(s) but " ++ comptimeIntDigits(fields.len) ++
+                " placeholder(s) but " ++ comptimeIntDigits(n_fields) ++
                 " argument(s) were given: " ++ q);
         }
         return buildSegs(q);
@@ -160,19 +157,18 @@ pub fn kindOf(comptime T: type) ArgKind {
 
 pub fn allValues(comptime Args: type) bool {
     comptime {
-        const fields = @typeInfo(Args).@"struct".fields;
-        for (fields) |f| {
-            if (kindOf(f.type) != .value) return false;
+        const field_types = @typeInfo(Args).@"struct".field_types;
+        for (field_types) |typ| {
+            if (kindOf(typ) != .value) return false;
         }
         return true;
     }
 }
 
-/// Comptime final SQL with `$n` placeholders (fast path).
 pub fn finalSql(comptime q: []const u8, comptime Args: type) []const u8 {
     comptime {
         @setEvalBranchQuota(50000);
-        var buf: [q.len + @typeInfo(Args).@"struct".fields.len * 8]u8 = undefined;
+        var buf: [q.len + @typeInfo(Args).@"struct".field_names.len * 8]u8 = undefined;
         var o: usize = 0;
         var param: usize = 0;
         var i: usize = 0;
@@ -215,8 +211,7 @@ pub fn fnv64Runtime(s: []const u8) u64 {
     return h;
 }
 
-pub fn stmtNameRuntime(sql: []const u8, out: *[20]u8) []const u8 {
-    const h = fnv64Runtime(sql);
+fn putStmtName(h: u64, out: *[20]u8) []const u8 {
     const hex = "0123456789abcdef";
     out[0..4].* = "pgz_".*;
     var i: usize = 0;
@@ -225,6 +220,28 @@ pub fn stmtNameRuntime(sql: []const u8, out: *[20]u8) []const u8 {
         out[4 + i] = hex[(h >> shift) & 0xF];
     }
     return out[0..20];
+}
+
+pub fn stmtNameRuntime(sql: []const u8, out: *[20]u8) []const u8 {
+    return putStmtName(fnv64Runtime(sql), out);
+}
+
+pub fn stmtNameForOids(base_name: []const u8, oids: []const u32, out: *[20]u8) []const u8 {
+    var h = fnv64Runtime(base_name);
+    var nb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &nb, @intCast(oids.len), .big);
+    for (nb) |c| {
+        h ^= c;
+        h *%= 0x100000001b3;
+    }
+    for (oids) |o| {
+        std.mem.writeInt(u32, &nb, o, .big);
+        for (nb) |c| {
+            h ^= c;
+            h *%= 0x100000001b3;
+        }
+    }
+    return putStmtName(h, out);
 }
 
 pub fn stmtName(comptime sql: []const u8) []const u8 {
@@ -243,7 +260,6 @@ pub fn stmtName(comptime sql: []const u8) []const u8 {
     }
 }
 
-/// NAMEDATALEN - 1
 pub const max_ident_bytes = 63;
 
 pub fn validateIdent(name: []const u8) errors.Error!void {
@@ -257,9 +273,6 @@ pub fn validateIdent(name: []const u8) errors.Error!void {
     }
 }
 
-/// Runtime-safe quoting: `"name"` with `"` doubled. Dotted names are split
-/// (`schema.table` → `"schema"."table"`); use `pg.raw` for the rare case of
-/// a literal dot inside a single identifier.
 pub fn quoteIdentInto(out: []u8, name: []const u8) errors.Error![]const u8 {
     try validateIdent(name);
     var o: usize = 0;
@@ -288,9 +301,6 @@ pub fn quoteIdentInto(out: []u8, name: []const u8) errors.Error![]const u8 {
     return out[0..o];
 }
 
-/// Comptime identifier validation + quoting for literal column names
-/// (insert/update/cols helpers). Compile error on invalid names — the
-/// strict charset [A-Za-z0-9_$] applies because these are comptime-known.
 pub fn comptimeQuoteIdent(comptime name: []const u8) []const u8 {
     comptime {
         if (name.len == 0) @compileError("empty identifier");
@@ -320,8 +330,6 @@ pub fn comptimeQuoteIdent(comptime name: []const u8) []const u8 {
     }
 }
 
-/// Quoted identifier (postgres.js `sql('name')`). Storage travels by
-/// value inside the args tuple — never returns dangling pointers.
 pub const Ident = struct {
     buf: [max_ident_bytes * 2 + 3]u8 = undefined,
     len: u16 = 0,
@@ -340,8 +348,6 @@ pub fn ident(name: []const u8) errors.Error!Ident {
     return out;
 }
 
-/// Verbatim SQL — the explicit, auditable escape hatch
-/// (postgres.js nested `sql.unsafe`).
 pub const Raw = struct {
     sql: []const u8,
     pub const pg_raw = true;
@@ -350,8 +356,6 @@ pub fn raw(sql: []const u8) Raw {
     return .{ .sql = sql };
 }
 
-/// Nested validated SQL fragment (postgres.js `` sql`...` ``).
-/// The parsed segments live as a comptime decl (`Parts`) — zero runtime cost.
 pub fn TypedFrag(comptime parts: []const Seg, comptime Args: type) type {
     return struct {
         args: Args,
@@ -369,7 +373,6 @@ pub fn fragEmpty() EmptyFrag {
     return .{ .args = .{} };
 }
 
-/// Value list for `WHERE x IN (...)` (postgres.js `sql([1,2,3])`).
 pub fn TypedValueList(comptime T: type) type {
     return struct {
         elems: T,
@@ -380,8 +383,6 @@ pub fn valueList(elems: anytype) TypedValueList(@TypeOf(elems)) {
     return .{ .elems = elems };
 }
 
-/// `insert into t ("a","b") values ($1,$2)` (postgres.js `sql(obj, 'a','b')`).
-/// Pass `null` for `cols` to use all struct fields (postgres.js `sql(obj)`).
 pub fn TypedInsert(comptime T: type, comptime colspec: anytype) type {
     return struct {
         obj: T,
@@ -396,7 +397,6 @@ pub fn insertAll(obj: anytype) TypedInsert(@TypeOf(obj), .{}) {
     return .{ .obj = obj };
 }
 
-/// Multi-row insert (postgres.js `sql(users, 'a','b')`).
 pub fn TypedInsertMany(comptime T: type, comptime colspec: anytype) type {
     return struct {
         rows: []const T,
@@ -404,14 +404,18 @@ pub fn TypedInsertMany(comptime T: type, comptime colspec: anytype) type {
         pub const Cols = colspec;
     };
 }
-pub fn insertMany(rows: anytype, comptime colspec: anytype) TypedInsertMany(rowElemType(rows), colspec) {
+pub fn insertMany(rows: anytype, comptime colspec: anytype) TypedInsertMany(rowElemType(@TypeOf(rows)), colspec) {
     return .{ .rows = rows };
 }
-fn rowElemType(rows: anytype) type {
-    return @typeInfo(@TypeOf(rows)).pointer.child;
+fn rowElemType(comptime Rows: type) type {
+    const info = @typeInfo(Rows);
+    if (info != .pointer) return info.array.child;
+    const child = info.pointer.child;
+    const ci = @typeInfo(child);
+    if (ci == .array) return ci.array.child;
+    return child;
 }
 
-/// `update t set "a" = $1, "b" = $2` (postgres.js `sql(obj, cols)` in updates).
 pub fn TypedUpdate(comptime T: type, comptime colspec: anytype) type {
     return struct {
         obj: T,
@@ -426,7 +430,6 @@ pub fn updateAll(obj: anytype) TypedUpdate(@TypeOf(obj), .{}) {
     return .{ .obj = obj };
 }
 
-/// `"a", "b"` select list (postgres.js `sql(['a','b'])`).
 pub fn TypedCols(comptime colspec: anytype) type {
     return struct {
         pub const pg_cols = true;
@@ -437,15 +440,13 @@ pub fn cols(comptime c: anytype) TypedCols(c) {
     return .{};
 }
 
-/// `colspec` is a comptime tuple of column names; an EMPTY tuple means
-/// "all fields of the object type".
 fn colCount(comptime colspec: anytype, comptime Obj: type) usize {
-    if (comptime colspec.len == 0) return @typeInfo(Obj).@"struct".fields.len;
-    return @typeInfo(@TypeOf(colspec)).@"struct".fields.len;
+    if (comptime colspec.len == 0) return @typeInfo(Obj).@"struct".field_names.len;
+    return @typeInfo(@TypeOf(colspec)).@"struct".field_names.len;
 }
 
 fn colName(comptime colspec: anytype, comptime Obj: type, comptime i: usize) []const u8 {
-    if (comptime colspec.len == 0) return @typeInfo(Obj).@"struct".fields[i].name;
+    if (comptime colspec.len == 0) return @typeInfo(Obj).@"struct".field_names[i];
     return colspec[i];
 }
 
@@ -455,6 +456,7 @@ pub const RenderCtx = struct {
     encs: *std.ArrayList(types.Enc),
     scratch: *std.ArrayList(u8),
     param_count: u32 = 0,
+    deny_unsafe: bool = false,
 
     fn nextParam(self: *RenderCtx) errors.Error!u32 {
         self.param_count += 1;
@@ -473,17 +475,16 @@ pub const RenderCtx = struct {
     }
 };
 
-/// Render a query + arguments into SQL text + encoded parameters.
 pub fn renderQuery(ctx: *RenderCtx, comptime q: []const u8, args: anytype) errors.Error!void {
     comptime _ = segsFor(q, @TypeOf(args));
 
     if (comptime allValues(@TypeOf(args))) {
         try ctx.sql.appendSlice(ctx.gpa, comptime finalSql(q, @TypeOf(args)));
-        const fields = @typeInfo(@TypeOf(args)).@"struct".fields;
-        inline for (fields) |f| {
+        const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        inline for (field_names) |name| {
             _ = try ctx.nextParam();
             var ectx = ctx.encodeCtx();
-            try types.encodeParam(&ectx, @field(args, f.name));
+            try types.encodeParam(&ectx, @field(args, name));
         }
     } else {
         try renderSegs(ctx, comptime segsFor(q, @TypeOf(args)), args);
@@ -510,21 +511,24 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
             try types.encodeParam(&ectx, arg);
         },
         .ident => try ctx.sql.appendSlice(ctx.gpa, arg.quoted()),
-        .raw => try ctx.sql.appendSlice(ctx.gpa, arg.sql),
+        .raw => {
+            if (ctx.deny_unsafe) return error.UnsafeDenied;
+            try ctx.sql.appendSlice(ctx.gpa, arg.sql);
+        },
         .frag => try renderSegs(ctx, T.Parts, arg.args),
         .value_list => {
             switch (@typeInfo(@TypeOf(arg.elems))) {
                 .pointer => if (arg.elems.len == 0) return error.InvalidQuery,
-                .@"struct" => |info| if (info.fields.len == 0) return error.InvalidQuery,
-                else => unreachable,
+                .@"struct" => |info| if (info.field_names.len == 0) return error.InvalidQuery,
+                else => return error.InvalidQuery,
             }
             try ctx.sql.append(ctx.gpa, '(');
             const E = @TypeOf(arg.elems);
             switch (@typeInfo(E)) {
                 .@"struct" => {
-                    const fields = @typeInfo(E).@"struct".fields;
-                    inline for (fields, 0..) |_, i| {
-                        if (i != 0) try ctx.sql.append(ctx.gpa, ',');
+                    const field_names = @typeInfo(E).@"struct".field_names;
+                    inline for (field_names, 0..) |_, i| {
+                        if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                         _ = try ctx.nextParam();
                         try ctx.appendParamRef();
                         var ectx = ctx.encodeCtx();
@@ -535,7 +539,7 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
                     if (p.size != .slice) @compileError("valueList expects a tuple or slice");
                     var first = true;
                     for (arg.elems) |e| {
-                        if (!first) try ctx.sql.append(ctx.gpa, ',');
+                        if (!first) try ctx.sql.appendSlice(ctx.gpa, ", ");
                         first = false;
                         _ = try ctx.nextParam();
                         try ctx.appendParamRef();
@@ -553,12 +557,12 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
             if (comptime colCount(Cols, Obj) == 0) @compileError("insert requires at least one column");
             try ctx.sql.append(ctx.gpa, '(');
             inline for (0..comptime colCount(Cols, Obj)) |i| {
-                if (i != 0) try ctx.sql.append(ctx.gpa, ',');
+                if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                 try ctx.sql.appendSlice(ctx.gpa, comptime comptimeQuoteIdent(colName(Cols, Obj, i)));
             }
             try ctx.sql.appendSlice(ctx.gpa, ") values (");
             inline for (0..comptime colCount(Cols, Obj)) |i| {
-                if (i != 0) try ctx.sql.append(ctx.gpa, ',');
+                if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                 _ = try ctx.nextParam();
                 try ctx.appendParamRef();
                 const name = comptime colName(Cols, Obj, i);
@@ -574,15 +578,15 @@ fn renderArg(ctx: *RenderCtx, arg: anytype) errors.Error!void {
             if (comptime colCount(Cols, Row) == 0) @compileError("insertMany requires at least one column");
             try ctx.sql.append(ctx.gpa, '(');
             inline for (0..comptime colCount(Cols, Row)) |i| {
-                if (i != 0) try ctx.sql.append(ctx.gpa, ',');
+                if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                 try ctx.sql.appendSlice(ctx.gpa, comptime comptimeQuoteIdent(colName(Cols, Row, i)));
             }
             try ctx.sql.appendSlice(ctx.gpa, ") values ");
             for (arg.rows, 0..) |row, ri| {
-                if (ri != 0) try ctx.sql.append(ctx.gpa, ',');
+                if (ri != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                 try ctx.sql.append(ctx.gpa, '(');
                 inline for (0..comptime colCount(Cols, Row)) |i| {
-                    if (i != 0) try ctx.sql.append(ctx.gpa, ',');
+                    if (i != 0) try ctx.sql.appendSlice(ctx.gpa, ", ");
                     _ = try ctx.nextParam();
                     try ctx.appendParamRef();
                     const name = comptime colName(Cols, Row, i);

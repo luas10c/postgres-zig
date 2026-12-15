@@ -1,7 +1,7 @@
 .{
     .name = .postgres_zig,
     .version = "0.2.0",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0xc6f13316186e1477,
     .paths = .{
         "build.zig",
@@ -9,11 +9,5 @@
         "src",
         "tests",
         "README.md",
-    },
-    .dependencies = .{
-        .pg = .{
-            .url = "git+https://github.com/karlseguin/pg.zig#2c7c6cae50a32fa5cc53eabf490a072f41d6f3b0",
-            .hash = "pg-0.0.0-Wp_7gYHeBgAD8sCL-4MUhOs3K14n-Fu4EquuoB-BNVo5",
-        },
     },
 }

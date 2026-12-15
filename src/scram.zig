@@ -8,8 +8,6 @@ pub const mechanism = "SCRAM-SHA-256";
 pub const nonce_raw_len = 18;
 pub const nonce_b64_len = 24;
 
-/// Scratch buffers sized for SCRAM-SHA-256 exchanges. Keep as value type —
-/// lives on the connection stack.
 pub const Buffers = struct {
     first_buf: [96 + 256]u8 = undefined,
     first_len: usize = 0,
@@ -47,12 +45,9 @@ fn saslEscape(out: []u8, s: []const u8) usize {
 
 const ServerFirst = struct {
     iteration_count: u32,
-    /// borrowed from the server message
     combined_nonce: []const u8,
 };
 
-/// Builds the client-first-message (`n,,n=<user>,r=<nonce>`) with a
-/// CSPRNG nonce. Also stashes `client-first-bare` (AuthMessage prefix).
 pub fn clientFirst(b: *Buffers, io: std.Io, username: []const u8) errors.Error![]const u8 {
     io.randomSecure(b.nonce[0..]) catch return error.Unexpected;
 
@@ -60,6 +55,9 @@ pub fn clientFirst(b: *Buffers, io: std.Io, username: []const u8) errors.Error![
     const nonce_s = std.base64.standard.Encoder.encode(&nonce_b64, &b.nonce);
 
     var esc_buf: [192]u8 = undefined;
+    var esc_want: usize = 0;
+    for (username) |ch| esc_want += if (ch == '=' or ch == ',') 3 else 1;
+    if (esc_want > esc_buf.len) return error.InvalidValue;
     const esc_len = saslEscape(&esc_buf, username);
 
     const total = 5 + esc_len + 3 + nonce_s.len;
@@ -78,7 +76,6 @@ pub fn clientFirst(b: *Buffers, io: std.Io, username: []const u8) errors.Error![
     return b.first_buf[0..b.first_len];
 }
 
-/// Parses `r=<nonce>,s=<base64 salt>,i=<iterations>` (hostile-input safe).
 fn parseServerFirst(b: *Buffers, msg: []const u8) errors.Error!ServerFirst {
     var nonce: []const u8 = "";
     var salt_b64: []const u8 = "";
@@ -93,7 +90,7 @@ fn parseServerFirst(b: *Buffers, msg: []const u8) errors.Error!ServerFirst {
             else => {},
         }
     }
-    if (nonce.len == 0 or salt_b64.len == 0 or iter == 0) return error.InvalidScramMessage;
+    if (nonce.len == 0 or salt_b64.len == 0 or iter == 0 or iter > 10_000_000) return error.InvalidScramMessage;
 
     var nonce_b64: [nonce_b64_len]u8 = undefined;
     const nonce_s = std.base64.standard.Encoder.encode(&nonce_b64, &b.nonce);
@@ -110,8 +107,6 @@ fn parseServerFirst(b: *Buffers, msg: []const u8) errors.Error!ServerFirst {
     return .{ .iteration_count = iter, .combined_nonce = nonce };
 }
 
-/// Builds the client-final-message (`c=biws,r=<nonce>,p=<proof>`) and the
-/// expected server signature. `password` is only borrowed during this call.
 pub fn clientFinal(
     b: *Buffers,
     password: []const u8,
@@ -165,7 +160,6 @@ pub fn clientFinal(
     return b.final_buf[0..b.final_len];
 }
 
-/// Verifies the server-final-message (`v=<base64>`), constant-time.
 pub fn verifyServerFinal(b: *Buffers, msg: []const u8) errors.Error!void {
     if (msg.len < 3 or msg[0] != 'v' or msg[1] != '=') return error.InvalidScramMessage;
     const sig_b64 = msg[2..];

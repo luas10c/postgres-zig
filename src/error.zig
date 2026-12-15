@@ -1,9 +1,6 @@
 const std = @import("std");
 
-/// Every error the driver can produce. Kept explicit (no inferred sets)
-/// so the public API is self-documenting.
 pub const Error = error{
-    /// Server error; details in `lastDiagnostics()`.
     PgError,
     UnsafeTransaction,
     MessageNotSupported,
@@ -42,8 +39,6 @@ pub const Error = error{
     Unexpected,
 };
 
-/// Structured PostgreSQL error/notice fields (protocol v3 ErrorResponse).
-/// All strings are copies owned by the diagnostics arena.
 pub const Diagnostics = struct {
     severity: []const u8 = "",
     severity_non_local: []const u8 = "",
@@ -63,7 +58,6 @@ pub const Diagnostics = struct {
     file: []const u8 = "",
     line: []const u8 = "",
     routine: []const u8 = "",
-    /// Final query text that was executing (never includes parameters).
     query: []const u8 = "",
 
     pub fn isUniqueViolation(d: Diagnostics) bool {
@@ -80,10 +74,6 @@ pub const Diagnostics = struct {
     }
 };
 
-/// Parse an ErrorResponse/NoticeResponse payload (sequence of
-/// `field_code:u8, cstring` pairs, terminated by a 0 byte) into `d`,
-/// copying every string into `arena`. Malformed payloads are tolerated
-/// (parser treats server as hostile — never panics).
 pub fn parseErrorFields(payload: []const u8, arena: std.mem.Allocator, d: *Diagnostics) !void {
     var i: usize = 0;
     while (i < payload.len) {

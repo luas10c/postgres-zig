@@ -15,14 +15,12 @@ const Column = types.Column;
 const Value = types.Value;
 
 pub const QueryOptions = struct {
-    /// Per-query timeout (watchdog → CancelRequest at the deadline).
     timeout_ns: ?u64 = null,
     prepare: ?bool = null,
     raw_results: bool = false,
 };
 
 pub const UnsafeOptions = struct {
-    /// postgres.js parity: prepared statements off by default in unsafe.
     prepare: bool = false,
 };
 
@@ -50,6 +48,7 @@ pub fn connect(io: std.Io, gpa: std.mem.Allocator, opts: options.Options) errors
         .on_parameter = opts.on_parameter,
         .on_parameter_data = opts.on_parameter_data,
         .allow_insecure_auth = opts.allow_insecure_auth,
+        .deny_unsafe = opts.deny_unsafe,
         .max_message_bytes = opts.max_message_bytes,
         .max_result_bytes = opts.max_result_bytes,
         .binary_first_exec = opts.binary_first_exec,
@@ -94,12 +93,10 @@ pub const Postgres = struct {
         self.gpa.destroy(self);
     }
 
-    /// `sql.end({timeout})` — reject new queries, wait, then force.
     pub fn end(self: *Postgres, o: EndOptions) errors.Error!void {
         return self.pool.end(o.timeout_ns);
     }
 
-    /// `sql.close()` — immediate teardown.
     pub fn close(self: *Postgres) void {
         self.deinit();
     }
@@ -134,8 +131,6 @@ pub const Postgres = struct {
         }
     }
 
-    /// Main API (tagged-template equivalent):
-    /// `db.query("select ... where id = {}", .{id})`
     pub fn query(self: *Postgres, comptime q: []const u8, args: anytype) errors.Error!Result {
         return self.queryOpts(q, args, .{});
     }
@@ -188,7 +183,12 @@ pub const Postgres = struct {
             .io = self.io,
             .host_idx = c.host_idx,
             .pid = c.pid,
-            .secret = c.secret,
+            .secret_key = blk: {
+                var b: [256]u8 = undefined;
+                @memcpy(b[0..c.secret_len], c.secret_key[0..c.secret_len]);
+                break :blk b;
+            },
+            .secret_len = c.secret_len,
             .deadline_ns = @as(i128, std.Io.Timestamp.now(self.io, .real).nanoseconds) + @as(i128, @intCast(t)),
         };
         const th = std.Thread.spawn(.{}, Watchdog.run, .{&wd}) catch return error.Unexpected;
@@ -198,14 +198,11 @@ pub const Postgres = struct {
         };
         wd.done.store(true, .seq_cst);
         th.join();
-        if (exec_err) |e| return e;
         if (wd.fired and c.diagnostics.isQueryCanceled()) return error.Timeout;
+        if (exec_err) |e| return e;
         return null;
     }
 
-    /// Sink lists are arena-backed: ownership moves to the Result, so the
-    /// list lengths are zeroed by hand — `clearRetainingCapacity` would memset
-    /// the memory the Result now points to.
     fn fillResult(self: *Postgres, c: *Conn, sink: *conn_mod.RowsSink, res: *Result) errors.Error!void {
         _ = self;
         res.columns = sink.columns.items;
@@ -214,10 +211,9 @@ pub const Postgres = struct {
         sink.rows.items.len = 0;
         res.count = sink.count;
         res.command_tag = sink.command_tag;
-        res.state = .{ .pid = c.pid, .secret = c.secret };
+        res.state = .{ .pid = c.pid, .secret = res.arena().dupe(u8, c.secret_key[0..c.secret_len]) catch return error.OutOfMemory };
     }
 
-    /// Simple protocol — multiple statements, no parameters (`` sql``.simple() ``).
     pub fn simple(self: *Postgres, sql: []const u8) errors.Error!Result {
         const c = try self.pool.acquire();
         var res = Result{ .arena_state = std.heap.ArenaAllocator.init(self.gpa), .transform = self.transform };
@@ -241,10 +237,6 @@ pub const Postgres = struct {
         return res;
     }
 
-    /// `sql.unsafe(query, args)` — raw SQL with positional `$1...` params.
-    /// Without parameters it uses the simple protocol (multiple statements
-    /// allowed — same as postgres.js). Explicitly dangerous by design;
-    /// gated by `deny_unsafe` / audited via `on_unsafe`.
     pub fn unsafe(self: *Postgres, sql: []const u8, args: anytype, o: UnsafeOptions) errors.Error!Result {
         if (self.deny_unsafe) return error.UnsafeDenied;
         if (self.on_unsafe) |hook| {
@@ -260,7 +252,7 @@ pub const Postgres = struct {
             const has_args = blk: {
                 const info = @typeInfo(@TypeOf(args));
                 if (info != .@"struct") break :blk false;
-                break :blk info.@"struct".fields.len > 0;
+                break :blk info.@"struct".field_names.len > 0;
             };
 
             if (has_args) {
@@ -268,7 +260,7 @@ pub const Postgres = struct {
                     exec_err = e;
                 };
                 if (exec_err == null) {
-                    const name: []const u8 = if (o.prepare) qb.stmtNameRuntime(sql, &c.name_buf) else "";
+                    const name: []const u8 = if (o.prepare) c.effectiveStmtName(qb.stmtNameRuntime(sql, &c.name_buf), c.encs_buf.items) else "";
                     c.execExtended(sql, name, .{ .sink = .{ .rows = &sink }, .prepare = o.prepare }) catch |e| {
                         exec_err = e;
                     };
@@ -292,14 +284,12 @@ pub const Postgres = struct {
         return res;
     }
 
-    /// `sql.file(path, args)` — run a (trusted) SQL file with `$1...` params.
     pub fn file(self: *Postgres, path: []const u8, args: anytype, o: UnsafeOptions) errors.Error!Result {
         const sql_text = std.fs.cwd().readFileAlloc(self.gpa, path, 16 * 1024 * 1024) catch return error.InvalidQuery;
         defer self.gpa.free(sql_text);
         return self.unsafe(sql_text, args, o);
     }
 
-    /// `` sql``.describe() `` — final SQL, parameter OIDs and columns.
     pub fn describe(self: *Postgres, comptime q: []const u8, args: anytype) errors.Error!Describe {
         const c = try self.pool.acquire();
         var desc = Describe{ .arena_state = std.heap.ArenaAllocator.init(self.gpa) };
@@ -312,10 +302,11 @@ pub const Postgres = struct {
 
             const sql = try c.renderQueryArgs(q, args);
             const Args = @TypeOf(args);
-            const name: []const u8 = if (comptime qb.allValues(Args))
+            const base_name: []const u8 = if (comptime qb.allValues(Args))
                 comptime qb.stmtName(qb.finalSql(q, Args))
             else
                 qb.stmtNameRuntime(sql, &c.name_buf);
+            const name: []const u8 = c.effectiveStmtName(base_name, c.encs_buf.items);
 
             c.execExtended(sql, name, .{
                 .no_execute = true,
@@ -341,14 +332,11 @@ pub const Postgres = struct {
         return desc;
     }
 
-    /// Stream rows through a callback without materializing a Result
-    /// (`` sql``.forEach(fn) `` parity — rows decoded straight from the socket).
     pub fn forEach(self: *Postgres, ctx: anytype, comptime cb: anytype, comptime q: []const u8, args: anytype) errors.Error!void {
         const conn = try self.pool.acquire();
         var row_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer row_arena.deinit();
 
-        // Column metadata must outlive the per-row arena resets below.
         var columns_arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer columns_arena_state.deinit();
 
@@ -382,9 +370,6 @@ pub const Postgres = struct {
         if (exec_err) |e| return e;
     }
 
-    /// Execute several queries in ONE round-trip (improvement over the
-    /// postgres.js array-return trick, which only works inside transactions).
-    /// `db.pipeline(.{ .{ "insert into a values ({})", .{1} }, .{ "select 1", .{} } })`
     pub fn pipeline(self: *Postgres, queries: anytype) errors.Error![]Result {
         const c = try self.pool.acquire();
         var exec_err: ?errors.Error = null;
@@ -433,10 +418,16 @@ pub const Postgres = struct {
                     encs_copy[k].bytes = sa.dupe(u8, e.bytes) catch return error.OutOfMemory;
                 }
             }
-            const name: []const u8 = if (comptime qb.allValues(Args))
+            const base_name: []const u8 = if (comptime qb.allValues(Args))
                 comptime qb.stmtName(qb.finalSql(qsql, Args))
             else
                 qb.stmtNameRuntime(sql_copy, &c.name_buf);
+            var nb: [20]u8 = undefined;
+            const eff_name: []const u8 = if (oids_copy.len <= conn_mod.max_cached_params)
+                qb.stmtNameForOids(base_name, oids_copy, &nb)
+            else
+                "";
+            const name = sa.dupe(u8, eff_name) catch return error.OutOfMemory;
             staged[i] = .{ .sql = sql_copy, .name = name, .encs = encs_copy, .oids = oids_copy };
         }
 
@@ -479,8 +470,6 @@ pub const Postgres = struct {
         return results;
     }
 
-    /// `sql.begin(options)` — reserves a connection for the transaction.
-    /// RAII idiom: `errdefer tx.rollback() catch {};`
     pub fn begin(self: *Postgres, opts: []const u8) errors.Error!Tx {
         const c = try self.pool.acquire();
         var buf: [128]u8 = undefined;
@@ -500,8 +489,6 @@ pub const Postgres = struct {
         return .{ .pg = self, .conn = c };
     }
 
-    /// Callback-style: `db.beginFn(ctx, fn(ctx, tx) !T) !T` — commits on
-    /// success, rolls back on error (postgres.js `sql.begin(fn)`).
     pub fn beginFn(self: *Postgres, ctx: anytype, comptime func: anytype) anyerror!BeginRet(func) {
         var tx = try self.begin("");
         errdefer if (!tx.finished) tx.rollback() catch {};
@@ -515,15 +502,11 @@ pub const Postgres = struct {
         return @typeInfo(Ret).error_union.payload;
     }
 
-    /// `sql.reserve()` — dedicated connection (postgres.js parity).
     pub fn reserve(self: *Postgres) errors.Error!Reserved {
         const c = try self.pool.acquire();
         return .{ .pg = self, .conn = c };
     }
 
-    /// `` sql``.cursor(batch) `` — portal-based, throttled row batches.
-    /// The first batch is fetched eagerly; `next()` returns it, then
-    /// subsequent batches. Rows are borrowed (valid until the next call).
     pub fn cursor(self: *Postgres, batch: u32, comptime q: []const u8, args: anytype) errors.Error!Cursor {
         const c = try self.pool.acquire();
         var cur = Cursor{
@@ -557,8 +540,6 @@ pub const Postgres = struct {
         };
         cur.done = !suspended;
         cur.have_pending = true;
-        // Keep the first RowDescription for the resumed batches, names
-        // included: they point into the per-batch arena we reset every batch.
         {
             const ca = cur.cols_arena.allocator();
             const src = cur.pending.columns.items;
@@ -577,7 +558,8 @@ pub const Postgres = struct {
                     return error.OutOfMemory;
                 };
             }
-            cur.columns = .{ .items = cols, .capacity = cols.len };
+            cur.columns = std.ArrayList(Column).initBuffer(cols);
+            cur.columns.items.len = cols.len;
         }
         cur.pending.columns.items.len = 0;
         cur.format_len = @min(c.last_exec_format_len, cur.formats.len);
@@ -585,7 +567,6 @@ pub const Postgres = struct {
         return cur;
     }
 
-    /// `` sql`copy ... from stdin`.writable() `` — COPY IN.
     pub fn writable(self: *Postgres, comptime q: []const u8, args: anytype) errors.Error!CopyWriter {
         const c = try self.pool.acquire();
         c.execQuery(q, args, .{ .use_sync = false, .sink = .none }) catch |e| {
@@ -598,7 +579,6 @@ pub const Postgres = struct {
         return .{ .pg = self, .conn = c };
     }
 
-    /// `` sql`copy ... to stdout`.readable() `` — COPY OUT.
     pub fn readable(self: *Postgres, comptime q: []const u8, args: anytype) errors.Error!CopyReader {
         const c = try self.pool.acquire();
         c.execQuery(q, args, .{ .use_sync = false, .sink = .none }) catch |e| {
@@ -625,13 +605,10 @@ pub const Postgres = struct {
         return e;
     }
 
-    /// `sql.notify(channel, payload)` — safe parameterized pg_notify.
     pub fn notify(self: *Postgres, channel: []const u8, payload: []const u8) errors.Error!Result {
         return self.query("select pg_notify({}, {})", .{ channel, payload });
     }
 
-    /// `sql.listen(channel)` — reserves a dedicated connection for LISTEN.
-    /// `listener.poll()` blocks until the next notification.
     pub fn listen(self: *Postgres, channel: []const u8) errors.Error!Listener {
         const c = try self.pool.acquire();
 
@@ -663,7 +640,8 @@ const Watchdog = struct {
     io: std.Io = undefined,
     host_idx: usize,
     pid: u32,
-    secret: u32,
+    secret_key: [256]u8,
+    secret_len: usize,
     deadline_ns: i128,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fired: bool = false,
@@ -674,7 +652,7 @@ const Watchdog = struct {
             const now: i128 = @as(i128, std.Io.Timestamp.now(wd.conn_ctx.io, .real).nanoseconds);
             if (!wd.fired and now >= wd.deadline_ns) {
                 wd.fired = true;
-                conn_mod.sendCancelRequest(wd.conn_ctx, wd.host_idx, wd.pid, wd.secret) catch {};
+                conn_mod.sendCancelRequest(wd.conn_ctx, wd.host_idx, wd.pid, wd.secret_key[0..wd.secret_len]) catch {};
             }
             if (now >= wd.deadline_ns + 30 * std.time.ns_per_s) return;
             wd.io.sleep(std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
@@ -737,7 +715,6 @@ pub const Tx = struct {
         return res;
     }
 
-    /// Pipelined statements inside the transaction — ONE round-trip.
     pub fn pipeline(self: *Tx, queries: anytype) errors.Error![]Result {
         return self.pg.pipelineOn(self.conn, queries) catch |e| {
             self.pg.recordDiag(self.conn);
@@ -771,7 +748,6 @@ pub const Tx = struct {
         }
     }
 
-    /// `sql.savepoint(name)` — nested transaction savepoint.
     pub fn savepoint(self: *Tx, name: []const u8) errors.Error!Savepoint {
         try qb.validateIdent(name);
         var buf: [96]u8 = undefined;
@@ -780,9 +756,6 @@ pub const Tx = struct {
         return .{ .tx = self, .name = self.pg.gpa.dupe(u8, name) catch return error.OutOfMemory };
     }
 
-    /// `sql.prepare(gid)` — PREPARE TRANSACTION (two-phase commit).
-    /// Releases the connection; the transaction waits for COMMIT/ROLLBACK
-    /// PREPARED from another session.
     pub fn prepareTransaction(self: *Tx, gid: []const u8) errors.Error!void {
         if (self.finished) return error.UnsafeTransaction;
         if (gid.len > 100) return error.InvalidQuery;
@@ -855,20 +828,14 @@ pub const Cursor = struct {
     done: bool = false,
     have_pending: bool = false,
     batch_arena: std.heap.ArenaAllocator,
-    /// Column metadata outlives the per-batch arena: the server does not repeat
-    /// RowDescription when an open portal is resumed.
     cols_arena: std.heap.ArenaAllocator,
     columns: std.ArrayList(Column) = .empty,
-    /// Result formats the portal was bound with; resumed batches come back in
-    /// the same encoding, so the decoder must be told every time.
     formats: [conn_mod.max_cached_columns]u8 = undefined,
     format_len: usize = 0,
     broken: bool = false,
     released: bool = false,
     pending: conn_mod.RowsSink = undefined,
 
-    /// Next batch of rows (borrowed from the cursor arena — valid until
-    /// the following `next()`/`close()`), or null at the end.
     pub fn next(self: *Cursor) errors.Error!?[]Row {
         if (self.have_pending) {
             self.have_pending = false;
@@ -893,14 +860,11 @@ pub const Cursor = struct {
 
         self.done = !suspended;
         if (self.done) {
-            // Portal exhausted: close the extended-query cycle (Sync) so the
-            // connection is clean for the next user, then hand it back.
             if (self.finish()) |_| {} else |e| return self.fail(e);
         }
         return self.buildRows();
     }
 
-    /// Sync + drain + release once the portal is done.
     fn finish(self: *Cursor) errors.Error!void {
         self.conn.writeSyncMessage() catch return error.WriteFailed;
         self.conn.flushOut() catch return error.WriteFailed;
@@ -918,8 +882,6 @@ pub const Cursor = struct {
     fn fail(self: *Cursor, e: errors.Error) errors.Error {
         self.broken = true;
         self.pg.recordDiag(self.conn);
-        // The extended-query flow is mid-sequence: Sync first, otherwise the
-        // server has no ReadyForQuery for us to drain.
         self.conn.writeSyncMessage() catch {
             self.pg.pool.discard(self.conn);
             self.batch_arena.deinit();
@@ -942,7 +904,6 @@ pub const Cursor = struct {
         return e;
     }
 
-    /// `sql.CLOSE` — close the cursor and return the connection.
     pub fn close(self: *Cursor) errors.Error!void {
         defer {
             self.batch_arena.deinit();
@@ -973,8 +934,6 @@ pub const CopyWriter = struct {
         try self.conn.writeCopyData(data);
     }
 
-    /// Finish the COPY (CopyDone + Sync) and return the number of rows the
-    /// server copied.
     pub fn end(self: *CopyWriter) errors.Error!i64 {
         const n = self.conn.finishCopyIn() catch |e| {
             self.pg.recordDiag(self.conn);
@@ -985,8 +944,6 @@ pub const CopyWriter = struct {
         return n;
     }
 
-    /// Abort the COPY (CopyFail) with an error message; returns the
-    /// server's error.
     pub fn fail(self: *CopyWriter, err_msg: []const u8) errors.Error!void {
         self.conn.abortCopyIn(err_msg) catch |e| {
             self.pg.recordDiag(self.conn);
@@ -1003,8 +960,6 @@ pub const CopyReader = struct {
     pg: *Postgres,
     conn: *Conn,
 
-    /// Next COPY data chunk (borrowed — valid until the next call), or
-    /// null when the copy finished.
     pub fn next(self: *CopyReader) errors.Error!?[]const u8 {
         while (true) {
             const msg = self.conn.readMessage() catch |e| {
@@ -1037,7 +992,6 @@ pub const CopyReader = struct {
         }
     }
 
-    /// Abandon a COPY TO STDOUT: drain remaining data to completion.
     pub fn finish(self: *CopyReader) errors.Error!void {
         while (true) {
             const msg = self.conn.readMessage() catch |e| {
@@ -1070,7 +1024,6 @@ pub const CopyReader = struct {
         }
     }
 
-    /// Explicitly abandon the stream by draining it to completion.
     pub fn close(self: *CopyReader) errors.Error!void {
         return self.finish();
     }
@@ -1081,8 +1034,6 @@ pub const Listener = struct {
     conn: *Conn,
     channel: []const u8,
 
-    /// Blocking wait for the next notification. Returned slices are
-    /// borrowed from the read buffer — valid until the next `poll()`.
     pub fn poll(self: *Listener) errors.Error!conn_mod.Conn.Notification {
         while (true) {
             const msg = self.conn.readMessage() catch |e| {

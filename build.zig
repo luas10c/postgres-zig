@@ -10,7 +10,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Unit tests (no server required)
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/unit.zig"),
@@ -25,7 +24,6 @@ pub fn build(b: *std.Build) void {
     const unit_step = b.step("test", "Run unit tests (no database required)");
     unit_step.dependOn(&run_unit.step);
 
-    // Integration tests (require a running PostgreSQL; set PG_URL or defaults)
     const integration_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/integration.zig"),

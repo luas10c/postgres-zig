@@ -6,7 +6,6 @@ const types = @import("types.zig");
 const query = @import("query.zig");
 const result_mod = @import("result.zig");
 
-/// >= std.crypto.tls min_buffer_len
 const io_min_buffer = 32 * 1024;
 
 fn nowNs(io: std.Io) i128 {
@@ -17,7 +16,6 @@ pub const Column = types.Column;
 pub const Value = types.Value;
 pub const Row = result_mod.Row;
 
-/// Shared per-Postgres TLS context (CA bundle, lazily loaded once).
 pub const TlsCtx = struct {
     bundle: std.crypto.Certificate.Bundle = .empty,
     lock: std.Io.RwLock = .init,
@@ -35,12 +33,12 @@ pub const ConnCtx = struct {
     on_parameter: ?options.ParameterHook,
     on_parameter_data: ?*anyopaque,
     allow_insecure_auth: bool,
+    deny_unsafe: bool = false,
     max_message_bytes: usize,
     max_result_bytes: usize,
     binary_first_exec: bool,
 };
 
-/// Messages sent by the backend.
 pub const back = struct {
     pub const authentication = 'R';
     pub const backend_key_data = 'K';
@@ -66,7 +64,6 @@ pub const back = struct {
     pub const notification_response = 'A';
 };
 
-/// Messages sent by the frontend.
 pub const front = struct {
     pub const bind = 'B';
     pub const copy_data = 'd';
@@ -82,7 +79,6 @@ pub const front = struct {
     pub const query = 'Q';
 };
 
-/// Authentication request sub-codes (inside 'R' messages).
 pub const auth = struct {
     pub const ok: u32 = 0;
     pub const cleartext_password: u32 = 3;
@@ -92,18 +88,12 @@ pub const auth = struct {
     pub const sasl_final: u32 = 12;
 };
 
-/// protocol 3.0
-pub const protocol_version: u32 = 196608;
+pub const protocol_version: u32 = 196610;
 pub const ssl_request_code: u32 = 80877103;
 pub const cancel_request_code: u32 = 80877102;
 
-/// Statement/portal limits from PostgreSQL.
 pub const max_statement_cache: usize = 256;
 
-/// Extracts result-column type OIDs from a RowDescription payload
-/// (count, then per column: name\0, table oid, attnum, type oid, typlen,
-/// typmod, format). Returns how many OIDs were written, or 0 when the message
-/// is malformed or wider than `out`.
 pub fn parseResultOids(data: []const u8, out: []u32) usize {
     if (data.len < 2) return 0;
     const n = std.mem.readInt(u16, data[0..2], .big);
@@ -114,9 +104,9 @@ pub fn parseResultOids(data: []const u8, out: []u32) usize {
         const z = std.mem.indexOfScalarPos(u8, data, i, 0) orelse return 0;
         i = z + 1;
         if (i + 18 > data.len) return 0;
-        i += 4 + 2; // table oid + attnum
+        i += 4 + 2;
         out[k] = std.mem.readInt(u32, data[i..][0..4], .big);
-        i += 4 + 2 + 4 + 2; // type oid + typlen + typmod + format
+        i += 4 + 2 + 4 + 2;
     }
     return n;
 }
@@ -129,14 +119,11 @@ const CacheEntry = struct {
     name: [20]u8,
     n_oids: u8,
     oids: [max_cached_params]u32,
-    lru: u32,
+    lru: u64,
     n_result: u8 = unknown_result_cols,
     result_oids: [max_cached_columns]u32 = undefined,
 };
 
-/// Bump allocator over arena-backed chunks. One arena allocation serves many
-/// rows, so per-row work is a pointer bump instead of an arena alloc (which
-/// costs an atomic RMW per call). Chunks double up to `max_chunk`.
 pub const Bump = struct {
     arena: std.mem.Allocator,
     chunk: []u8 = &.{},
@@ -150,7 +137,9 @@ pub const Bump = struct {
         const off = std.mem.alignForward(usize, b.pos, a);
         if (off + n > b.chunk.len) {
             const want = if (n + a > max_chunk) n + a else @min(@max(n + a, @max(b.chunk.len * 2, first_chunk)), max_chunk);
-            b.chunk = b.arena.alloc(u8, want) catch return error.OutOfMemory;
+            const raw = b.arena.alloc(u8, want + 16) catch return error.OutOfMemory;
+            const adjust = std.mem.alignForward(usize, @intFromPtr(raw.ptr), 16) - @intFromPtr(raw.ptr);
+            b.chunk = raw[adjust..][0..want];
             b.pos = n;
             return b.chunk[0..n];
         }
@@ -158,8 +147,6 @@ pub const Bump = struct {
         return b.chunk[off..][0..n];
     }
 
-    /// Reuse the current chunk from the start. Only valid when everything
-    /// handed out so far has been discarded (multi-statement simple queries).
     pub fn reset(b: *Bump) void {
         b.pos = 0;
     }
@@ -209,7 +196,6 @@ pub const Bump = struct {
     }
 };
 
-/// Materializes rows into an arena (regular queries).
 pub const RowsSink = struct {
     arena: std.mem.Allocator,
     max_bytes: usize = std.math.maxInt(usize),
@@ -230,7 +216,6 @@ pub const RowsSink = struct {
     }
 };
 
-/// Streams rows one at a time through a callback (forEach / iter).
 pub const StreamRowFn = *const fn (ctx: ?*anyopaque, columns: []const Column, values: []const Value) errors.Error!void;
 pub const StreamSink = struct {
     gpa: std.mem.Allocator,
@@ -277,7 +262,9 @@ pub const Conn = struct {
     scratch: std.ArrayList(u8) = .empty,
 
     pid: u32 = 0,
-    secret: u32 = 0,
+    secret_key: [256]u8 = undefined,
+    secret_len: usize = 0,
+    protocol_minor: u32 = 2,
     tx_status: u8 = 'I',
     server_version: u32 = 0,
     standard_conforming_strings: bool = true,
@@ -290,12 +277,11 @@ pub const Conn = struct {
     scram: scram.Buffers = .{},
     name_buf: [20]u8 = undefined,
 
-    cache: [max_statement_cache]?CacheEntry = [_]?CacheEntry{null} ** max_statement_cache,
+    cache: [max_statement_cache]?CacheEntry = @splat(null),
     last_result_oids: [max_cached_columns]u32 = undefined,
     last_n_result: usize = 0,
     last_result_overflow: bool = true,
     last_result_formats: [max_cached_columns]u8 = undefined,
-    /// How many formats the last Bind requested (0 = all text).
     last_exec_format_len: usize = 0,
     cache_clock: u64 = 0,
     cache_len: usize = 0,
@@ -315,7 +301,6 @@ pub const Conn = struct {
                 }
                 c.cache_clock -= oldest - 1;
             } else {
-                // Preserve ordering while compacting the bounded cache.
                 var order: [max_statement_cache]*CacheEntry = undefined;
                 var n: usize = 0;
                 for (c.cache[0..c.cache_len]) |*slot| {
@@ -381,13 +366,71 @@ pub const Conn = struct {
     pub fn isExpired(c: *const Conn) bool {
         const now = nowNs(c.io);
         if (c.lifetime_limit_ns) |lim| {
-            const age: u128 = @intCast(now - c.created_at_ns);
+            const delta = now - c.created_at_ns;
+            const age: u128 = if (delta < 0) 0 else @intCast(delta);
             if (age >= @as(u128, lim)) return true;
         }
         if (c.idle_deadline_ns) |d| {
             if (now >= d) return true;
         }
         return false;
+    }
+
+    const ConnectRace = union(enum) {
+        connected: errors.Error!std.Io.net.Stream,
+        timed_out: void,
+    };
+
+    fn sleepFor(io: std.Io, timeout_ns: u64) void {
+        io.sleep(.fromNanoseconds(@intCast(timeout_ns)), .awake) catch {};
+    }
+
+    fn attemptConnect(io: std.Io, host: []const u8, port: u16) errors.Error!std.Io.net.Stream {
+        if (std.Io.net.IpAddress.parse(host, port)) |addr| {
+            return addr.connect(io, .{ .mode = .stream }) catch |e| return switch (e) {
+                error.Timeout => error.ConnectTimeout,
+                error.Canceled => error.Cancelled,
+                else => error.ConnectFailed,
+            };
+        } else |_| {}
+        const hn = std.Io.net.HostName.init(host) catch return error.InvalidUrl;
+        return hn.connect(io, port, .{ .mode = .stream }) catch |e| return switch (e) {
+            error.UnknownHostName => error.UnknownHostName,
+            error.Timeout => error.ConnectTimeout,
+            error.Canceled => error.Cancelled,
+            else => error.ConnectFailed,
+        };
+    }
+
+    fn drainConnectRace(sel: *std.Io.Select(ConnectRace), io: std.Io) void {
+        while (sel.cancel()) |extra| {
+            if (extra == .connected) {
+                if (extra.connected) |stream| stream.close(io) else |_| {}
+            }
+        }
+    }
+
+    fn connectWithTimeout(c: *Conn, host: []const u8, port: u16) errors.Error!std.Io.net.Stream {
+        var buffer: [2]ConnectRace = undefined;
+        var sel = std.Io.Select(ConnectRace).init(c.io, &buffer);
+        sel.async(.connected, attemptConnect, .{ c.io, host, port });
+        sel.async(.timed_out, sleepFor, .{ c.io, c.ctx.resolved.opts.connect_timeout });
+        const first = sel.await() catch |e| switch (e) {
+            error.Canceled => {
+                drainConnectRace(&sel, c.io);
+                return error.Cancelled;
+            },
+        };
+        switch (first) {
+            .timed_out => {
+                drainConnectRace(&sel, c.io);
+                return error.ConnectTimeout;
+            },
+            .connected => |res| {
+                drainConnectRace(&sel, c.io);
+                return res;
+            },
+        }
     }
 
     fn connectTransport(c: *Conn, host_idx: usize) errors.Error!void {
@@ -406,21 +449,7 @@ pub const Conn = struct {
         const port = if (r.ports.len > host_idx) r.ports[host_idx] else 5432;
         c.rememberHost(host);
 
-        const stream = blk: {
-            const timeout = std.Io.Timeout{ .duration = std.Io.Duration.fromNanoseconds(@intCast(r.opts.connect_timeout)) };
-            if (std.Io.net.IpAddress.parse(host, port)) |addr| {
-                break :blk std.Io.net.IpAddress.connect(&addr, c.io, .{ .mode = .stream, .timeout = timeout }) catch |e| switch (e) {
-                    error.Timeout => return error.ConnectTimeout,
-                    else => return error.ConnectFailed,
-                };
-            } else |_| {}
-            const hn = std.Io.net.HostName.init(host) catch return error.InvalidUrl;
-            break :blk std.Io.net.HostName.connect(hn, c.io, port, .{ .mode = .stream, .timeout = timeout }) catch |e| switch (e) {
-                error.Timeout => return error.ConnectTimeout,
-                error.UnknownHostName => return error.UnknownHostName,
-                else => return error.ConnectFailed,
-            };
-        };
+        const stream = try c.connectWithTimeout(host, port);
         c.stream = stream;
 
         const ssl_mode = r.opts.ssl;
@@ -476,15 +505,16 @@ pub const Conn = struct {
 
         var have_ca = false;
         if (ctx.tls) |t| {
-            if (!t.loaded and !t.failed) {
+            if (!t.loaded) {
                 t.lock.lockUncancelable(c.io);
                 defer t.lock.unlock(c.io);
-                if (!t.loaded and !t.failed) {
+                if (!t.loaded) {
                     const now = std.Io.Clock.Timestamp.now(c.io, .real);
+                    t.failed = false;
                     t.bundle.rescan(c.gpa, c.io, now.raw) catch {
                         t.failed = true;
                     };
-                    t.loaded = true;
+                    if (!t.failed) t.loaded = true;
                 }
             }
             have_ca = t.loaded and !t.failed;
@@ -572,11 +602,17 @@ pub const Conn = struct {
                 back.parameter_status => try c.handleParameterStatus(msg.data),
                 back.backend_key_data => {
                     if (msg.data.len < 8) return error.ProtocolError;
+                    const key = msg.data[4..];
+                    if (key.len > c.secret_key.len) return error.ProtocolError;
                     c.pid = std.mem.readInt(u32, msg.data[0..4], .big);
-                    c.secret = std.mem.readInt(u32, msg.data[4..8], .big);
+                    @memcpy(c.secret_key[0..key.len], key);
+                    c.secret_len = key.len;
                 },
                 back.notice_response => c.dispatchNotice(msg.data),
-                back.negotiate_protocol_version => {},
+                back.negotiate_protocol_version => {
+                    if (msg.data.len < 8) return error.ProtocolError;
+                    c.protocol_minor = std.mem.readInt(u32, msg.data[0..4], .big);
+                },
                 back.ready_for_query => {
                     if (msg.data.len != 1 or !isTxStatus(msg.data[0])) return error.ProtocolError;
                     c.tx_status = msg.data[0];
@@ -622,7 +658,7 @@ pub const Conn = struct {
                 h2.update(salt);
                 h2.final(&outer);
 
-                var response: ["md5".len + 32]u8 = "md5".* ++ [_]u8{0} ** 32;
+                var response: ["md5".len + 32]u8 = "md5".* ++ @as([32]u8, @splat(0));
                 _ = std.fmt.bufPrint(response["md5".len..], "{x}", .{&outer}) catch return error.Unexpected;
 
                 c.beginMessage(front.password_message) catch return error.WriteFailed;
@@ -683,10 +719,22 @@ pub const Conn = struct {
         }
     }
 
-    pub fn handleParameterStatus(c: *Conn, data: []const u8) errors.Error!void {
+    pub const ParameterStatus = struct { name: []const u8, value: []const u8 };
+
+    pub fn parseParameterStatus(data: []const u8) errors.Error!ParameterStatus {
         const z1 = std.mem.indexOfScalar(u8, data, 0) orelse return error.ProtocolError;
-        const name = data[0..z1];
-        const value = data[z1 + 1 ..];
+        const raw_value = data[z1 + 1 ..];
+        const value = if (raw_value.len > 0 and raw_value[raw_value.len - 1] == 0)
+            raw_value[0 .. raw_value.len - 1]
+        else
+            raw_value;
+        return .{ .name = data[0..z1], .value = value };
+    }
+
+    pub fn handleParameterStatus(c: *Conn, data: []const u8) errors.Error!void {
+        const ps = try parseParameterStatus(data);
+        const name = ps.name;
+        const value = ps.value;
         if (std.mem.eql(u8, name, "server_version")) {
             c.server_version = std.fmt.parseInt(u32, value[0..@min(value.len, 2)], 10) catch 0;
         } else if (std.mem.eql(u8, name, "standard_conforming_strings")) {
@@ -719,7 +767,6 @@ pub const Conn = struct {
 
     pub const Message = struct {
         tag: u8,
-        /// Borrowed zero-copy slice — valid until the next `readMessage`.
         data: []const u8,
     };
 
@@ -774,10 +821,6 @@ pub const Conn = struct {
         return status == 'I' or status == 'T' or status == 'E';
     }
 
-    /// Finish COPY IN: CopyDone + Sync in one flush, then read the server's
-    /// CommandComplete / ErrorResponse through ReadyForQuery. The Sync must
-    /// travel with CopyDone — the backend holds its output until it sees one,
-    /// so waiting for CommandComplete before syncing would deadlock.
     pub fn finishCopyIn(c: *Conn) errors.Error!i64 {
         try c.writeCopyDone();
         try c.writeSyncMessage();
@@ -811,8 +854,6 @@ pub const Conn = struct {
         }
     }
 
-    /// Finish COPY OUT: the server already sent CopyDone; Sync + Flush first
-    /// (so its CommandComplete is not withheld), then read to ReadyForQuery.
     pub fn finishCopyOut(c: *Conn) errors.Error!void {
         try c.writeSyncMessage();
         try c.flushOut();
@@ -838,7 +879,6 @@ pub const Conn = struct {
         }
     }
 
-    /// Abort COPY IN: CopyFail + Sync, then surface the server's error.
     pub fn abortCopyIn(c: *Conn, err_msg: []const u8) errors.Error!void {
         try c.writeCopyFail(err_msg);
         try c.writeSyncMessage();
@@ -878,9 +918,10 @@ pub const Conn = struct {
 
     pub fn copyDiagnostics(c: *Conn, arena: std.mem.Allocator) errors.Diagnostics {
         var d = c.diagnostics;
-        inline for (@typeInfo(errors.Diagnostics).@"struct".fields) |f| {
-            if (f.type == []const u8) {
-                @field(d, f.name) = arena.dupe(u8, @field(d, f.name)) catch "";
+        const info = @typeInfo(errors.Diagnostics).@"struct";
+        inline for (info.field_names, info.field_types) |name, typ| {
+            if (typ == []const u8) {
+                @field(d, name) = arena.dupe(u8, @field(d, name)) catch "";
             }
         }
         return d;
@@ -912,17 +953,12 @@ pub const Conn = struct {
         return c.cacheFind(name, oids) != null;
     }
 
-    /// Result-column OIDs recorded for an already-prepared statement, or
-    /// null when the statement is not cached or its column OIDs are unknown.
     pub fn cachedResultOids(c: *Conn, name: []const u8, oids: []const u32) ?[]const u32 {
         const entry = c.cacheFind(name, oids) orelse return null;
         if (entry.n_result == unknown_result_cols) return null;
         return entry.result_oids[0..entry.n_result];
     }
 
-    /// Per-column result format codes (1 = binary) for the given result OIDs.
-    /// The returned slice borrows per-connection scratch and stays valid
-    /// until the next query.
     pub fn resultFormatsFor(c: *Conn, result_oids: []const u32) []const u8 {
         const nf = @min(result_oids.len, max_cached_columns);
         for (result_oids[0..nf], 0..) |o, i| c.last_result_formats[i] = if (types.binResultOid(o)) 1 else 0;
@@ -931,7 +967,10 @@ pub const Conn = struct {
 
     fn cacheFind(c: *Conn, name: []const u8, oids: []const u32) ?*CacheEntry {
         if (name.len != 20 or oids.len > max_cached_params) return null;
-        for (c.cache[0..c.cache_len]) |*slot| {
+        var idx = c.cache_len;
+        while (idx > 0) {
+            idx -= 1;
+            const slot = &c.cache[idx];
             const entry = if (slot.*) |*e| e else continue;
             if (std.mem.eql(u8, &entry.name, name) and entry.n_oids == oids.len) {
                 var match = true;
@@ -955,6 +994,13 @@ pub const Conn = struct {
         c.cacheInsert(name, oids);
     }
 
+    pub fn effectiveStmtName(c: *Conn, base_name: []const u8, encs: []const types.Enc) []const u8 {
+        if (encs.len > max_cached_params) return "";
+        var oids_stack: [max_cached_params]u32 = undefined;
+        for (encs, 0..) |e, i| oids_stack[i] = e.oid;
+        return query.stmtNameForOids(base_name, oids_stack[0..encs.len], &c.name_buf);
+    }
+
     fn cacheInsert(c: *Conn, name: []const u8, oids: []const u32) void {
         if (name.len != 20 or oids.len > max_cached_params) return;
         c.tickCache();
@@ -974,7 +1020,7 @@ pub const Conn = struct {
             slot = &c.cache[c.cache_len].?;
             c.cache_len += 1;
         } else {
-            var oldest: u32 = std.math.maxInt(u32);
+            var oldest: u64 = std.math.maxInt(u64);
             var found = false;
             for (c.cache[0..c.cache_len]) |*sl| {
                 const entry = if (sl.*) |*e| e else continue;
@@ -1153,7 +1199,6 @@ pub const Conn = struct {
         try c.flushOut();
     }
 
-    /// Render a comptime query into the connection's reusable buffers.
     pub fn renderQueryArgs(c: *Conn, comptime q: []const u8, args: anytype) errors.Error![]const u8 {
         c.sql_buf.clearRetainingCapacity();
         c.encs_buf.clearRetainingCapacity();
@@ -1163,12 +1208,12 @@ pub const Conn = struct {
             .sql = &c.sql_buf,
             .encs = &c.encs_buf,
             .scratch = &c.scratch,
+            .deny_unsafe = c.ctx.deny_unsafe,
         };
         try query.renderQuery(&rctx, q, args);
         return c.sql_buf.items;
     }
 
-    /// Encode positional args for raw SQL (`$1`, `$2`, ... already in the text).
     pub fn encodePositional(c: *Conn, args: anytype) errors.Error!void {
         c.encs_buf.clearRetainingCapacity();
         c.scratch.clearRetainingCapacity();
@@ -1177,21 +1222,17 @@ pub const Conn = struct {
             .encs = &c.encs_buf,
             .scratch = &c.scratch,
         };
-        const fields = @typeInfo(@TypeOf(args)).@"struct".fields;
-        inline for (fields) |f| {
-            try types.encodeParam(&ectx, @field(args, f.name));
+        const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        inline for (field_names) |name| {
+            try types.encodeParam(&ectx, @field(args, name));
         }
     }
 
     pub const ExecOptions = struct {
-        /// Execute row cap (cursors).
         rows_limit: u32 = 0,
-        /// false sends Flush instead of Sync (cursor batches, COPY start).
         use_sync: bool = true,
         prepare: bool = true,
-        /// Describe-only: parse/describe, never execute.
         no_execute: bool = false,
-        /// Skip decoding; return raw text bytes.
         raw_results: bool = false,
         sink: RowSink = .none,
         suspended: ?*bool = null,
@@ -1200,20 +1241,17 @@ pub const Conn = struct {
         result_formats: ?[]const u8 = null,
     };
 
-    /// Execute a comptime query on this connection (extended protocol).
     pub fn execQuery(c: *Conn, comptime q: []const u8, args: anytype, eo: ExecOptions) errors.Error!void {
         const Args = @TypeOf(args);
         const sql = try c.renderQueryArgs(q, args);
-        if (comptime query.allValues(Args)) {
-            const name = comptime query.stmtName(query.finalSql(q, Args));
-            try c.execExtended(sql, name, eo);
-        } else {
-            const name = query.stmtNameRuntime(sql, &c.name_buf);
-            try c.execExtended(sql, name, eo);
-        }
+        const base_name: []const u8 = if (comptime query.allValues(Args))
+            comptime query.stmtName(query.finalSql(q, Args))
+        else
+            query.stmtNameRuntime(sql, &c.name_buf);
+        const name: []const u8 = if (eo.prepare) c.effectiveStmtName(base_name, c.encs_buf.items) else "";
+        try c.execExtended(sql, name, eo);
     }
 
-    /// Execute already-rendered SQL with a pre-decided statement name.
     pub fn execExtended(c: *Conn, sql: []const u8, name: []const u8, eo: ExecOptions) errors.Error!void {
         _ = c.diag_arena.reset(.retain_capacity);
         c.setQueryContext(sql);
@@ -1226,7 +1264,7 @@ pub const Conn = struct {
             oids = oids_stack[0..encs.len];
         }
 
-        const want_prepare = eo.prepare and name.len > 0;
+        const want_prepare = eo.prepare and name.len > 0 and encs.len <= max_cached_params;
         var cached_entry: ?*CacheEntry = null;
         if (want_prepare) cached_entry = c.cacheFind(name, oids);
         const cached = cached_entry != null;
@@ -1240,9 +1278,6 @@ pub const Conn = struct {
         c.last_n_result = 0;
         c.last_result_overflow = true;
         var eo_mut = eo;
-        // Describe runs before Bind, so RowDescription always echoes the
-        // statement default (text): the decoder must use the formats actually
-        // requested in Bind, not the ones reported back.
         if (result_oids) |roids| {
             const n = @min(roids.len, max_cached_columns);
             for (roids[0..n], 0..) |o, i| c.last_result_formats[i] = if (types.binResultOid(o)) 1 else 0;
@@ -1254,9 +1289,6 @@ pub const Conn = struct {
         }
 
         if (!cached and want_prepare and c.ctx.binary_first_exec and !eo.no_execute) {
-            // Two phases on a cache miss: Parse+Describe+Sync learns the result
-            // OIDs, then Bind can request binary exactly like a cache hit.
-            // Costs one extra round trip, so it is opt-in.
             try c.writeParse(name, sql, oids);
             try c.writeDescribeStatement(name);
             try c.writeSyncMessage();
@@ -1277,12 +1309,8 @@ pub const Conn = struct {
                 eo_mut.result_formats = null;
                 c.last_exec_format_len = 0;
             }
-            // The statement now exists server-side: record it before executing
-            // so a later failure cannot make us re-Parse the same name.
             c.cacheInsert(name, oids);
 
-            // Describe again: Execute alone does not repeat RowDescription, and
-            // the sink needs the column metadata.
             try c.writeDescribeStatement(name);
             try c.writeBind(name, encs, result_oids);
             try c.writeExecute(eo.rows_limit);
@@ -1321,7 +1349,6 @@ pub const Conn = struct {
         }
     }
 
-    /// Simple protocol query (multi-statement, no parameters).
     pub fn execSimple(c: *Conn, sql: []const u8, eo: ExecOptions) errors.Error!void {
         _ = c.diag_arena.reset(.retain_capacity);
         c.setQueryContext(sql);
@@ -1376,8 +1403,6 @@ pub const Conn = struct {
         }
     }
 
-    /// Read one statement's results inside a pipeline (stops at
-    /// CommandComplete/EmptyQuery — no ReadyForQuery until the last one).
     pub fn readStatement(c: *Conn, eo: ExecOptions) errors.Error!void {
         var guard: usize = 0;
         while (true) {
@@ -1416,8 +1441,6 @@ pub const Conn = struct {
         }
     }
 
-    /// Record result-column OIDs from a RowDescription into per-connection
-    /// scratch (consumed by cacheInsert). Sink-independent.
     fn noteResultOids(c: *Conn, data: []const u8) void {
         c.last_n_result = 0;
         c.last_result_overflow = true;
@@ -1555,9 +1578,8 @@ pub const Conn = struct {
     }
 };
 
-/// Opens a raw connection and sends a CancelRequest for the given
-/// backend pid/secret (see PostgreSQL docs: "canceling queries in progress").
-pub fn sendCancelRequest(ctx: *const ConnCtx, host_idx: usize, pid: u32, secret: u32) errors.Error!void {
+pub fn sendCancelRequest(ctx: *const ConnCtx, host_idx: usize, pid: u32, secret_key: []const u8) errors.Error!void {
+    if (secret_key.len > 256) return error.ProtocolError;
     const r = ctx.resolved;
 
     var stream: std.Io.net.Stream = undefined;
@@ -1580,12 +1602,15 @@ pub fn sendCancelRequest(ctx: *const ConnCtx, host_idx: usize, pid: u32, secret:
     var sreader = std.Io.net.Stream.Reader.init(stream, ctx.io, &rbuf);
     var swriter = std.Io.net.Stream.Writer.init(stream, ctx.io, &wbuf);
 
-    var msg: [16]u8 = undefined;
-    std.mem.writeInt(u32, msg[0..4], 16, .big);
-    std.mem.writeInt(u32, msg[4..8], cancel_request_code, .big);
-    std.mem.writeInt(u32, msg[8..12], pid, .big);
-    std.mem.writeInt(u32, msg[12..16], secret, .big);
-    swriter.interface.writeAll(&msg) catch {
+    var head: [12]u8 = undefined;
+    std.mem.writeInt(u32, head[0..4], @intCast(12 + secret_key.len), .big);
+    std.mem.writeInt(u32, head[4..8], cancel_request_code, .big);
+    std.mem.writeInt(u32, head[8..12], pid, .big);
+    swriter.interface.writeAll(&head) catch {
+        stream.close(ctx.io);
+        return error.WriteFailed;
+    };
+    if (secret_key.len > 0) swriter.interface.writeAll(secret_key) catch {
         stream.close(ctx.io);
         return error.WriteFailed;
     };

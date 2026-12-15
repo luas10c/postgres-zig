@@ -1,5 +1,3 @@
-//! Diagnostics-parsing unit tests — no database required.
-
 const std = @import("std");
 const postgres = @import("postgres-zig");
 const errors = postgres.errors;
@@ -19,13 +17,11 @@ test "parseErrorFields reads every field and tolerates truncation" {
     try testing.expectEqualStrings("ERROR", d.severity);
     try testing.expectEqualStrings("scram.sasl", d.file);
 
-    // payload cut mid-field: the remainder is taken as the value, no over-read
     var d2 = Diagnostics{};
     try parseErrorFields("C23505", a, &d2);
     try testing.expectEqualStrings("23505", d2.code);
     try testing.expectEqualStrings("", d2.message);
 
-    // unknown field codes are skipped, terminator ends the loop
     var d3 = Diagnostics{};
     try parseErrorFields("\x00Mignored\x00", a, &d3);
     try testing.expectEqualStrings("", d3.message);

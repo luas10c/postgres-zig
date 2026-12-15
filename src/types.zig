@@ -1,11 +1,9 @@
 const std = @import("std");
 const errors = @import("error.zig");
 
-/// 2000-01-01T00:00:00Z
 pub const pg_epoch_offset_sec: i64 = 946684800;
 
 pub const Date = struct {
-    /// Days since 2000-01-01.
     days: i32,
 
     pub fn fromCivil(y: i32, m: u8, d: u8) Date {
@@ -17,12 +15,10 @@ pub const Date = struct {
 };
 
 pub const Time = struct {
-    /// Microseconds since midnight.
     usec: i64,
 };
 
 pub const Timestamp = struct {
-    /// Microseconds since 2000-01-01T00:00:00 (naive or UTC-normalized).
     usec: i64,
 
     pub fn now(io: std.Io) Timestamp {
@@ -39,7 +35,6 @@ pub const Interval = struct {
 
 pub const days_from_1970_to_2000: i32 = 10957;
 
-/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
 pub fn daysFromCivil(y_in: i64, m: u8, d: u8) i32 {
     var y = y_in;
     if (m <= 2) y -= 1;
@@ -65,7 +60,6 @@ pub fn civilFromDays(z_in: i32) struct { y: i32, m: u8, d: u8 } {
     return .{ .y = @intCast(if (m <= 2) y + 1 else y), .m = m, .d = d };
 }
 
-/// Force an explicit PostgreSQL OID for a value (`sql.typed` parity).
 pub fn Typed(comptime T: type) type {
     return struct { value: T, oid: u32 };
 }
@@ -74,13 +68,11 @@ pub fn typed(v: anytype, o: u32) Typed(@TypeOf(v)) {
     return .{ .value = v, .oid = o };
 }
 
-/// Send as `bytea` (binary format).
 pub const Bytea = struct { bytes: []const u8 };
 pub fn bytea(bytes: []const u8) Bytea {
     return .{ .bytes = bytes };
 }
 
-/// Serialize with std.json and send as `json`.
 pub fn Json(comptime T: type) type {
     return struct { value: T };
 }
@@ -88,10 +80,6 @@ pub fn json(v: anytype) Json(@TypeOf(v)) {
     return .{ .value = v };
 }
 
-/// One fully-encoded protocol parameter.
-/// `bytes` points either into `buf` (small fixed-size binary values) or to
-/// user-owned memory (slices) or into the connection scratch (arrays/json).
-/// Built-in type object IDs (pg_type.oid).
 pub const oid = struct {
     pub const bool_: u32 = 16;
     pub const bytea: u32 = 17;
@@ -103,6 +91,7 @@ pub const oid = struct {
     pub const text: u32 = 25;
     pub const oid: u32 = 26;
     pub const xid: u32 = 28;
+    pub const oid8: u32 = 6437;
     pub const json: u32 = 114;
     pub const float4: u32 = 700;
     pub const float8: u32 = 701;
@@ -134,23 +123,20 @@ pub const oid = struct {
     pub const _bpchar: u32 = 1014;
     pub const _varchar: u32 = 1015;
     pub const _int8: u32 = 1016;
+    pub const _oid8: u32 = 6442;
     pub const _float4: u32 = 1021;
     pub const _float8: u32 = 1022;
     pub const _numeric: u32 = 1231;
 };
 
 pub const Enc = struct {
-    /// 0 = let the server infer.
     oid: u32,
-    /// 0 = text, 1 = binary.
     format: u8,
     bytes: []const u8,
     buf: [16]u8 = undefined,
-    /// protocol length -1 (vs an empty value with length 0).
     is_null: bool = false,
 };
 
-/// Infer the parameter OID for a Zig type (0 = unspecified/inferred).
 pub fn inferOid(comptime T: type) u32 {
     return switch (T) {
         bool => oid.bool_,
@@ -205,6 +191,7 @@ fn arrayOid(elem_oid: u32) u32 {
         .{ oid.int2, oid._int2 },
         .{ oid.int4, oid._int4 },
         .{ oid.int8, oid._int8 },
+        .{ oid.oid8, oid._oid8 },
         .{ oid.float4, oid._float4 },
         .{ oid.float8, oid._float8 },
         .{ oid.text, oid._text },
@@ -223,7 +210,6 @@ fn arrayOid(elem_oid: u32) u32 {
     return 0;
 }
 
-/// True when the type must be sent as text format (server inference).
 fn isTextualOid(o: u32) bool {
     return o == 0 or o == oid.text or o == oid.varchar or
         o == oid.bpchar or o == oid.name or o == oid.char or
@@ -237,14 +223,37 @@ pub const EncodeCtx = struct {
     gpa: std.mem.Allocator,
 };
 
-/// Append one encoded parameter for a Zig value (comptime-dispatched).
-/// Append an Enc, rewiring `bytes` (which points into the stack-local
-/// `item.buf`) to the appended copy's own buffer — avoiding dangling
-/// stack pointers (SQLi-adjacent memory-safety fix).
 fn appendEnc(ctx: *EncodeCtx, item: Enc, comptime n: usize) errors.Error!void {
     const idx = ctx.encs.items.len;
     try ctx.encs.append(ctx.gpa, item);
     if (n > 0) ctx.encs.items[idx].bytes = ctx.encs.items[idx].buf[0..n];
+}
+
+fn encodeOid8(ctx: *EncodeCtx, v: anytype) errors.Error!void {
+    switch (@typeInfo(@TypeOf(v))) {
+        .optional => {
+            if (v) |inner| {
+                try encodeOid8(ctx, inner);
+            } else {
+                try ctx.encs.append(ctx.gpa, .{ .oid = oid.oid8, .format = 0, .bytes = &.{}, .is_null = true });
+            }
+        },
+        .int => |i| {
+            if (comptime i.signedness == .signed) {
+                if (v < 0) return error.InvalidValue;
+            }
+            var item = Enc{ .oid = oid.oid8, .format = 1, .bytes = undefined };
+            std.mem.writeInt(u64, item.buf[0..8], @intCast(v), .big);
+            try appendEnc(ctx, item, 8);
+        },
+        .comptime_int => {
+            if (v < 0 or v > std.math.maxInt(u64)) return error.InvalidValue;
+            var item = Enc{ .oid = oid.oid8, .format = 1, .bytes = undefined };
+            std.mem.writeInt(u64, item.buf[0..8], @intCast(v), .big);
+            try appendEnc(ctx, item, 8);
+        },
+        else => return error.TypeMismatch,
+    }
 }
 
 pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
@@ -363,9 +372,25 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
                 try appendEnc(ctx, item, 16);
             } else if (T == Bytea) {
                 try encs.append(gpa, .{ .oid = oid.bytea, .format = 1, .bytes = value.bytes });
-            } else if (@hasField(T, "value") and @hasField(T, "oid") and isTyped(T)) {
+            } else if (comptime isTyped(T)) {
+                const V = @TypeOf(value.value);
                 if (isTextualOid(value.oid)) {
-                    try encs.append(gpa, .{ .oid = value.oid, .format = 0, .bytes = asText(value.value) });
+                    const textual = comptime switch (@typeInfo(V)) {
+                        .@"enum" => true,
+                        .array => |a| a.child == u8,
+                        .pointer => |p| (p.size == .slice and p.child == u8) or (p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8),
+                        else => false,
+                    };
+                    if (comptime textual) {
+                        try encs.append(gpa, .{ .oid = value.oid, .format = 0, .bytes = asText(value.value) });
+                    } else return error.TypeMismatch;
+                } else if (value.oid == oid.oid8) {
+                    try encodeOid8(ctx, value.value);
+                } else if (value.oid == oid._oid8) {
+                    switch (@typeInfo(V)) {
+                        .pointer, .array => try encodeArray(ctx, value.value, oid.oid8),
+                        else => return error.TypeMismatch,
+                    }
                 } else {
                     const before = encs.items.len;
                     try encodeParam(ctx, value.value);
@@ -415,13 +440,13 @@ fn asText(v: anytype) []const u8 {
 }
 
 fn isTyped(comptime T: type) bool {
-    const f = @typeInfo(T).@"struct".fields;
-    return f.len == 2 and std.mem.eql(u8, f[1].name, "oid") and f[1].type == u32 and std.mem.eql(u8, f[0].name, "value");
+    const info = @typeInfo(T).@"struct";
+    return info.field_names.len == 2 and std.mem.eql(u8, info.field_names[1], "oid") and info.field_types[1] == u32 and std.mem.eql(u8, info.field_names[0], "value");
 }
 
 fn isJsonWrapper(comptime T: type) bool {
-    const f = @typeInfo(T).@"struct".fields;
-    return f.len == 1 and std.mem.eql(u8, f[0].name, "value");
+    const info = @typeInfo(T).@"struct";
+    return info.field_names.len == 1 and std.mem.eql(u8, info.field_names[0], "value");
 }
 
 fn oidLen(o: u32) usize {
@@ -438,8 +463,6 @@ fn encodeDate(ctx: *EncodeCtx, d: Date) errors.Error!void {
     try appendEnc(ctx, item, 4);
 }
 
-/// Binary array encode for primitive element types. `elem_oid` must be
-/// non-zero, otherwise the caller should use a text array literal.
 fn encodeArray(ctx: *EncodeCtx, slice: anytype, elem_oid: u32) errors.Error!void {
     if (elem_oid == 0) return encodeArrayTextLiteral(ctx, slice);
     const gpa = ctx.gpa;
@@ -455,7 +478,7 @@ fn encodeArray(ctx: *EncodeCtx, slice: anytype, elem_oid: u32) errors.Error!void
 
     const Elem = switch (@typeInfo(@TypeOf(slice))) {
         .array => |a| a.child,
-        .pointer => |p| p.child,
+        .pointer => |p| if (@typeInfo(p.child) == .array) @typeInfo(p.child).array.child else p.child,
         else => @compileError("expected array or slice"),
     };
     const has_nulls = comptime @typeInfo(Elem) == .optional;
@@ -500,6 +523,17 @@ fn encodeElemBytes(comptime E: type, elem_oid: u32, elem: E, buf: *[16]u8) error
             return buf[0..1];
         },
         .int, .comptime_int => {
+            if (elem_oid == oid.oid8) {
+                switch (info) {
+                    .int => |ii| if (comptime ii.signedness == .signed) {
+                        if (elem < 0) return error.InvalidValue;
+                    },
+                    .comptime_int => if (elem < 0 or elem > std.math.maxInt(u64)) return error.InvalidValue,
+                    else => {},
+                }
+                std.mem.writeInt(u64, buf[0..8], @intCast(elem), .big);
+                return buf[0..8];
+            }
             const v: i64 = switch (info) {
                 .int => @intCast(elem),
                 else => @intCast(elem),
@@ -573,8 +607,6 @@ fn asF64(v: anytype, comptime E: type) f64 {
     };
 }
 
-/// Text array literal for element types without binary array encoding
-/// (strings, etc.) — `{v1,v2,"quoted",NULL}` with proper escaping.
 fn encodeArrayTextLiteral(ctx: *EncodeCtx, slice: anytype) errors.Error!void {
     const gpa = ctx.gpa;
     const start = ctx.scratch.items.len;
@@ -644,11 +676,9 @@ fn appendQuotedArrayElem(ctx: *EncodeCtx, s: []const u8) errors.Error!void {
 pub const Value = union(enum) {
     null_,
     bool_: bool,
-    /// All integer widths decoded to i64 (lossless).
     int: i64,
-    /// All float widths decoded to f64.
+    uint: u64,
     float: f64,
-    /// Any textual type (text/varchar/numeric/json/unknown/interval text...).
     text: []const u8,
     bytea: []const u8,
     date: Date,
@@ -659,11 +689,6 @@ pub const Value = union(enum) {
     array: struct { elems: []const Value, elem_oid: u32 },
 };
 
-/// Renders the value the way PostgreSQL sends it in text format, into the
-/// caller's buffer (no allocation). Binary-decoded values have no string form
-/// otherwise — e.g. reading an int8 snowflake id as text.
-/// PostgreSQL sends uuid as "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"; the binary
-/// form is the same 16 bytes raw.
 fn parseUuidText(bytes: []const u8) ![16]u8 {
     var out: [16]u8 = undefined;
     var n: usize = 0;
@@ -688,6 +713,7 @@ pub fn valueToText(v: Value, buf: []u8) errors.Error![]const u8 {
         .null_ => return error.TypeMismatch,
         .bool_ => |b| try w.writeAll(if (b) "t" else "f"),
         .int => |i| try w.print("{d}", .{i}),
+        .uint => |u| try w.print("{d}", .{u}),
         .float => |f| try w.print("{d}", .{f}),
         .text => |t| try w.writeAll(t),
         .bytea => |b| {
@@ -717,7 +743,6 @@ pub fn valueToText(v: Value, buf: []u8) errors.Error![]const u8 {
 
 fn writeDate(w: *std.Io.Writer, d: Date) !void {
     const c = civilFromDays(d.days + days_from_1970_to_2000);
-    // unsigned: {d:0>N} on a signed value prints a leading '+'
     if (c.y < 0) {
         try w.print("{d:0>4}-{d:0>2}-{d:0>2} BC", .{
             @as(u32, @intCast(-@as(i64, c.y))),
@@ -767,14 +792,15 @@ pub const Column = struct {
     attnum: i16,
 };
 
-/// Decode one field received in TEXT format (results use text format in
-/// this version — same wire format postgres.js consumes).
 pub fn decodeText(arena: std.mem.Allocator, col: Column, bytes: []const u8) errors.Error!Value {
     const o = col.type_oid;
     switch (o) {
         oid.bool_ => return .{ .bool_ = bytes.len > 0 and bytes[0] == 't' },
         oid.int2, oid.int4, oid.int8, oid.oid, oid.xid => {
             return .{ .int = std.fmt.parseInt(i64, bytes, 10) catch return error.InvalidValue };
+        },
+        oid.oid8 => {
+            return .{ .uint = std.fmt.parseInt(u64, bytes, 10) catch return error.InvalidValue };
         },
         oid.float4, oid.float8 => {
             return .{ .float = std.fmt.parseFloat(f64, bytes) catch return error.InvalidValue };
@@ -804,9 +830,6 @@ pub fn decodeText(arena: std.mem.Allocator, col: Column, bytes: []const u8) erro
     }
 }
 
-/// True when this driver can decode the type from the BINARY wire
-/// format (direct memory reads, no text parsing). Everything else is
-/// requested — and decoded — as text.
 pub fn binResultOid(o: u32) bool {
     return switch (o) {
         oid.bool_,
@@ -814,6 +837,7 @@ pub fn binResultOid(o: u32) bool {
         oid.int2,
         oid.int4,
         oid.int8,
+        oid.oid8,
         oid.oid,
         oid.xid,
         oid.float4,
@@ -828,9 +852,6 @@ pub fn binResultOid(o: u32) bool {
     };
 }
 
-/// Decode one field received in BINARY format. Lengths are validated
-/// strictly (hostile-server hardening): any mismatch is an error,
-/// never undefined behavior.
 pub fn decodeBinary(arena: std.mem.Allocator, col: Column, bytes: []const u8) errors.Error!Value {
     const o = col.type_oid;
     switch (o) {
@@ -849,6 +870,10 @@ pub fn decodeBinary(arena: std.mem.Allocator, col: Column, bytes: []const u8) er
         oid.int8 => {
             if (bytes.len != 8) return error.InvalidValue;
             return .{ .int = std.mem.readInt(i64, bytes[0..8], .big) };
+        },
+        oid.oid8 => {
+            if (bytes.len != 8) return error.InvalidValue;
+            return .{ .uint = std.mem.readInt(u64, bytes[0..8], .big) };
         },
         oid.oid, oid.xid => {
             if (bytes.len != 4) return error.InvalidValue;
@@ -898,6 +923,7 @@ fn elemOidOfArray(o: u32) u32 {
         .{ oid._int2, oid.int2 },
         .{ oid._int4, oid.int4 },
         .{ oid._int8, oid.int8 },
+        .{ oid._oid8, oid.oid8 },
         .{ oid._float4, oid.float4 },
         .{ oid._float8, oid.float8 },
         .{ oid._text, oid.text },
@@ -976,9 +1002,6 @@ pub fn decodeTimestampText(bytes: []const u8, tz: bool) !Value {
     return if (tz) .{ .timestamptz = .{ .usec = usec } } else .{ .timestamp = .{ .usec = usec } };
 }
 
-/// Parse a PostgreSQL array literal: `{elem,elem}` (with `[lb:ub]=` prefix
-/// skipped). Elements may be double-quoted with `"`/`\` escapes; `NULL`
-/// (unquoted) is a null element. Never panics on hostile input.
 pub fn parseArrayLiteral(arena: std.mem.Allocator, bytes: []const u8, elem_oid: u32) errors.Error![]const Value {
     var s = bytes;
     if (s.len >= 2 and s[0] == '[') {
@@ -1010,7 +1033,6 @@ pub fn parseArrayLiteral(arena: std.mem.Allocator, bytes: []const u8, elem_oid: 
                     try buf.append(arena, inner[j + 1]);
                     j += 2;
                 } else if (inner[j] == '"') {
-                    // "" inside a quoted element is a literal quote
                     if (j + 1 < inner.len and inner[j + 1] == '"') {
                         try buf.append(arena, '"');
                         j += 2;
@@ -1055,12 +1077,10 @@ pub fn coerce(comptime T: type, v: Value) errors.Error!T {
     return coerceNonNull(T, v);
 }
 
-/// Text is accepted wherever an integer/float/bool is expected: the first
-/// execution of a prepared statement (and every simple-protocol query) returns
-/// text results, so `getAt(i32, ..)` must not depend on the wire format.
 fn intFromValue(v: Value, comptime T: type) errors.Error!T {
     return switch (v) {
         .int => |i| std.math.cast(T, i) orelse return error.TypeMismatch,
+        .uint => |u| std.math.cast(T, u) orelse return error.TypeMismatch,
         .text => |t| std.fmt.parseInt(T, t, 10) catch return error.InvalidValue,
         else => error.TypeMismatch,
     };
@@ -1069,6 +1089,7 @@ fn intFromValue(v: Value, comptime T: type) errors.Error!T {
 fn floatFromValue(v: Value, comptime T: type) errors.Error!T {
     return switch (v) {
         .float => |f| @floatCast(f),
+        .uint => |u| @floatFromInt(u),
         .int => |i| @floatFromInt(i),
         .text => |t| std.fmt.parseFloat(T, t) catch return error.InvalidValue,
         else => error.TypeMismatch,

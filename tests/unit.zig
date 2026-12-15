@@ -1,6 +1,3 @@
-//! Unit tests — no database required. Aggregates the per-module suites
-//! under tests/unit/ and pulls in the tests embedded next to the code.
-
 const std = @import("std");
 const postgres = @import("postgres-zig");
 

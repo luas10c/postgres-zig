@@ -8,7 +8,7 @@ pub const Value = types.Value;
 
 pub const State = struct {
     pid: u32,
-    secret: u32,
+    secret: []const u8 = &.{},
 };
 
 pub const Result = struct {
@@ -18,7 +18,7 @@ pub const Result = struct {
     count: i64 = 0,
     command_tag: []const u8 = "",
     statement_name: []const u8 = "",
-    state: State = .{ .pid = 0, .secret = 0 },
+    state: State = .{ .pid = 0, .secret = &.{} },
     transform: options.ColumnTransform = .none,
 
     pub fn deinit(self: *Result) void {
@@ -34,17 +34,14 @@ pub const Result = struct {
         return .{ .values = self.rows[0].values, .columns = self.columns };
     }
 
-    /// Comptime-decode all rows into `[]T` (allocated in the result arena;
-    /// freed on `deinit`). Fields are matched by column name — exact, or
-    /// snake_case-transformed per the connection's `transform_column`.
     pub fn to(self: *Result, comptime T: type) errors.Error![]T {
         const n = self.rows.len;
         const out = self.arena().alloc(T, n) catch return error.OutOfMemory;
-        const fields = @typeInfo(T).@"struct".fields;
+        const info = @typeInfo(T).@"struct";
         for (self.rows, 0..) |row, ri| {
-            inline for (fields) |f| {
-                const idx = findColumn(self.columns, f.name, self.transform) orelse return error.UndefinedColumn;
-                @field(out[ri], f.name) = try types.coerce(f.type, row.values[idx]);
+            inline for (info.field_names, info.field_types) |name, typ| {
+                const idx = findColumn(self.columns, name, self.transform) orelse return error.UndefinedColumn;
+                @field(out[ri], name) = try types.coerce(typ, row.values[idx]);
             }
         }
         return out;
@@ -82,10 +79,6 @@ pub const Row = struct {
         return types.coerce(T, self.values[index]);
     }
 
-    /// Text form of a column, rendered into `buf` (no allocation). Works for
-    /// every type, including binary-decoded ones (int8 id, uuid, timestamps)
-    /// that have no string variant in `Value`.
-    /// Each call needs its own buffer: the result borrows `buf`.
     pub fn getText(self: Row, buf: []u8, name: []const u8) errors.Error![]const u8 {
         for (self.columns, 0..) |col, i| {
             if (std.mem.eql(u8, col.name, name)) {
@@ -101,7 +94,6 @@ pub const Row = struct {
     }
 };
 
-/// Describe-only result (`` sql`...`.describe() `` parity).
 pub const Describe = struct {
     arena_state: std.heap.ArenaAllocator,
     sql: []const u8 = "",
@@ -118,7 +110,6 @@ fn isUpper(c: u8) bool {
     return c >= 'A' and c <= 'Z';
 }
 
-/// Convert a Zig field name (any case) to snake_case (column convention).
 pub fn toSnake(comptime name: []const u8) []const u8 {
     comptime {
         var buf: [name.len * 2]u8 = undefined;
