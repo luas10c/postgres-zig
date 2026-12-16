@@ -27,8 +27,10 @@ pub const UnsafeHook = *const fn (user_data: ?*anyopaque, query: []const u8) any
 pub const Options = struct {
     url: ?[]const u8 = null,
 
-    hosts: []const []const u8 = &.{"localhost"},
-    ports: []const u16 = &.{5432},
+    /// Empty means "resolve from the environment (PGHOST/PGPORT), falling
+    /// back to localhost:5432".
+    hosts: []const []const u8 = &.{},
+    ports: []const u16 = &.{},
     path: ?[]const u8 = null,
 
     database: ?[]const u8 = null,
@@ -92,17 +94,18 @@ pub const Resolved = struct {
 fn percentDecode(arena: std.mem.Allocator, s: []const u8) errors.Error![]const u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(arena);
+    try out.ensureTotalCapacity(arena, s.len);
     var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '%' and i + 2 < s.len + 1 and i + 2 <= s.len - 1 + 1) {
-            if (i + 2 < s.len) {
-                const hi = std.fmt.charToDigit(s[i + 1], 16) catch return error.InvalidUrl;
-                const lo = std.fmt.charToDigit(s[i + 2], 16) catch return error.InvalidUrl;
-                try out.append(arena, hi * 16 + lo);
-                i += 2;
-            } else return error.InvalidUrl;
+    while (i < s.len) {
+        if (s[i] == '%') {
+            if (i + 2 >= s.len) return error.InvalidUrl;
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch return error.InvalidUrl;
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch return error.InvalidUrl;
+            try out.append(arena, hi * 16 + lo);
+            i += 3;
         } else {
             try out.append(arena, s[i]);
+            i += 1;
         }
     }
     return out.items;
@@ -126,9 +129,11 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
     var hosts = std.ArrayList([]const u8).empty;
     var ports = std.ArrayList(u16).empty;
 
-    var database: []const u8 = "";
-    var username: []const u8 = "";
-    var password: []const u8 = "";
+    // Explicit fields are defaults copied into the arena; URL components
+    // (when present) and then environment variables override/fill them.
+    var database: []const u8 = if (o.database) |d| try arena.dupe(u8, d) else "";
+    var username: []const u8 = if (o.username) |u| try arena.dupe(u8, u) else "";
+    var password: []const u8 = if (o.password) |p| try arena.dupe(u8, p) else "";
     var ssl: SslMode = o.ssl;
     var application_name: []const u8 = o.application_name;
     var connect_timeout: u64 = o.connect_timeout;
@@ -165,7 +170,7 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
         }
 
         if (std.mem.indexOfScalar(u8, url, '/')) |si| {
-            database = try arena.dupe(u8, url[si + 1 ..]);
+            database = try percentDecode(arena, url[si + 1 ..]);
             url = url[0..si];
         }
 
@@ -255,7 +260,8 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
         hosts.clearRetainingCapacity();
         ports.clearRetainingCapacity();
         try hosts.append(arena, env_host);
-        try ports.append(arena, std.fmt.parseInt(u16, try envOr(&o, arena, &.{"PGPORT"}, "5432"), 10) catch 5432);
+        const env_port = std.fmt.parseInt(u16, try envOr(&o, arena, &.{"PGPORT"}, "5432"), 10) catch 5432;
+        try ports.append(arena, if (o.ports.len > 0) o.ports[0] else env_port);
     }
     if (o.ssl == .prefer) {
         if (o.environ) |map| {
@@ -289,8 +295,8 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
     }
     if (std.mem.indexOfScalar(u8, password, 0) != null) return error.InvalidUrl;
 
-    const pw_copy = try arena.dupe(u8, password);
-
+    // Every path above (explicit field, URL percent-decode, environment)
+    // already stored `password` arena-owned; no second copy needed.
     var resolved_opts = o;
     resolved_opts.ssl = ssl;
     resolved_opts.connect_timeout = connect_timeout;
@@ -303,7 +309,7 @@ pub fn resolve(gpa: std.mem.Allocator, o: Options) errors.Error!Resolved {
         .unix_path = unix_path,
         .database = database,
         .username = username,
-        .password = pw_copy,
+        .password = password,
         .application_name = application_name,
         .parameters = o.parameters,
         .opts = resolved_opts,
@@ -332,4 +338,52 @@ test "resolve url" {
     try std.testing.expectEqual(@as(u64, 7 * std.time.ns_per_s), configured.opts.connect_timeout);
     try std.testing.expectEqual(@as(?u64, 3 * std.time.ns_per_s), configured.opts.idle_timeout);
     try std.testing.expectEqual(TargetSessionAttrs.standby, configured.opts.target_session_attrs);
+}
+
+test "resolve explicit fields, env fallback and URL precedence" {
+    // Field-by-field configuration (no URL) must be honored.
+    var fields = try resolve(std.testing.allocator, .{
+        .hosts = &.{"db.internal"},
+        .ports = &.{5544},
+        .database = "appdb",
+        .username = "alice",
+        .password = "secret",
+    });
+    defer fields.deinit();
+    try std.testing.expectEqualStrings("alice", fields.username);
+    try std.testing.expectEqualStrings("secret", fields.password);
+    try std.testing.expectEqualStrings("appdb", fields.database);
+    try std.testing.expectEqualStrings("db.internal", fields.hosts[0]);
+    try std.testing.expectEqual(@as(u16, 5544), fields.ports[0]);
+
+    // Without explicit hosts, PGHOST/PGPORT apply; an explicit port wins.
+    var map = std.process.Environ.Map.init(std.testing.allocator);
+    defer map.deinit();
+    try map.put("PGHOST", "envhost");
+    try map.put("PGPORT", "6000");
+    var env = try resolve(std.testing.allocator, .{
+        .environ = &map,
+        .username = "alice",
+        .database = "appdb",
+        .ports = &.{5439},
+    });
+    defer env.deinit();
+    try std.testing.expectEqualStrings("envhost", env.hosts[0]);
+    try std.testing.expectEqual(@as(u16, 5439), env.ports[0]);
+
+    // Nothing configured at all falls back to localhost:5432.
+    var dflt = try resolve(std.testing.allocator, .{ .username = "u", .database = "d" });
+    defer dflt.deinit();
+    try std.testing.expectEqualStrings("localhost", dflt.hosts[0]);
+    try std.testing.expectEqual(@as(u16, 5432), dflt.ports[0]);
+
+    // URL userinfo overrides explicit username/password fields.
+    var urlr = try resolve(std.testing.allocator, .{
+        .url = "postgres://bob:urlpw@host/db",
+        .username = "alice",
+        .password = "secret",
+    });
+    defer urlr.deinit();
+    try std.testing.expectEqualStrings("bob", urlr.username);
+    try std.testing.expectEqualStrings("urlpw", urlr.password);
 }

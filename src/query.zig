@@ -457,6 +457,9 @@ pub const RenderCtx = struct {
     scratch: *std.ArrayList(u8),
     param_count: u32 = 0,
     deny_unsafe: bool = false,
+    /// Optional arena (reset per query by the owner) backing encoded
+    /// parameter bytes so they stay valid while encs/scratch grow.
+    param_arena: ?*std.heap.ArenaAllocator = null,
 
     fn nextParam(self: *RenderCtx) errors.Error!u32 {
         self.param_count += 1;
@@ -465,13 +468,32 @@ pub const RenderCtx = struct {
     }
 
     fn appendParamRef(self: *RenderCtx) errors.Error!void {
-        var tmp: [8]u8 = undefined;
-        const s = std.fmt.bufPrint(&tmp, "${d}", .{self.param_count}) catch return error.Unexpected;
-        try self.sql.appendSlice(self.gpa, s);
+        // Manual decimal render ("$" + digits): appendParamRef runs once per
+        // parameter (hot in insertMany/valueList), avoid fmt machinery.
+        var tmp: [12]u8 = undefined;
+        var pos: usize = tmp.len;
+        var n = self.param_count;
+        if (n == 0) {
+            pos -= 1;
+            tmp[pos] = '0';
+        }
+        while (n > 0) {
+            pos -= 1;
+            tmp[pos] = @intCast('0' + n % 10);
+            n /= 10;
+        }
+        pos -= 1;
+        tmp[pos] = '$';
+        try self.sql.appendSlice(self.gpa, tmp[pos..]);
     }
 
     fn encodeCtx(self: *RenderCtx) types.EncodeCtx {
-        return .{ .encs = self.encs, .scratch = self.scratch, .gpa = self.gpa };
+        return .{
+            .encs = self.encs,
+            .scratch = self.scratch,
+            .gpa = self.gpa,
+            .stable = if (self.param_arena) |pa| pa.allocator() else null,
+        };
     }
 };
 

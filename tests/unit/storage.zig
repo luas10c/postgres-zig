@@ -4,6 +4,14 @@ const Bump = postgres.conn_mod.Bump;
 const parseResultOids = postgres.conn_mod.parseResultOids;
 const testing = std.testing;
 
+test "per-connection footprint stays lightweight" {
+    // The pool may hold many Conns; guard against inline-buffer bloat
+    // creeping back (was ~196KB: 90KB statement cache + 64KB socket
+    // buffers + 34KB TLS buffers).
+    try std.testing.expect(@sizeOf(postgres.Conn) < 100_000);
+    try std.testing.expect(@sizeOf(postgres.types.Enc) <= 24);
+}
+
 test "Bump serves aligned slices, grows chunks and resets" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

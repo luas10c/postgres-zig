@@ -6,7 +6,7 @@ const types = @import("types.zig");
 const query = @import("query.zig");
 const result_mod = @import("result.zig");
 
-const io_min_buffer = 32 * 1024;
+const io_min_buffer = 16 * 1024;
 
 fn nowNs(io: std.Io) i128 {
     return @as(i128, std.Io.Timestamp.now(io, .real).nanoseconds);
@@ -21,6 +21,12 @@ pub const TlsCtx = struct {
     lock: std.Io.RwLock = .init,
     loaded: bool = false,
     failed: bool = false,
+};
+
+pub const TlsBuffers = struct {
+    rbuf: [std.crypto.tls.Client.min_buffer_len + 512]u8,
+    wbuf: [std.crypto.tls.Client.min_buffer_len + 512]u8,
+    entropy: [std.crypto.tls.Client.Options.entropy_len]u8,
 };
 
 pub const ConnCtx = struct {
@@ -121,7 +127,9 @@ const CacheEntry = struct {
     oids: [max_cached_params]u32,
     lru: u64,
     n_result: u8 = unknown_result_cols,
-    result_oids: [max_cached_columns]u32 = undefined,
+    // Per-column wire formats (0=text, 1=binary) derived from the result
+    // OIDs: 1 byte/column instead of 4, quartering this array's footprint.
+    result_formats: [max_cached_columns]u8 = undefined,
 };
 
 pub const Bump = struct {
@@ -244,9 +252,9 @@ pub const Conn = struct {
     sock_rbuf: [io_min_buffer]u8 = undefined,
     sock_wbuf: [io_min_buffer]u8 = undefined,
     tls_client: ?*std.crypto.tls.Client = null,
-    tls_rbuf: [std.crypto.tls.Client.min_buffer_len + 512]u8 = undefined,
-    tls_wbuf: [std.crypto.tls.Client.min_buffer_len + 512]u8 = undefined,
-    entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined,
+    // TLS record buffers (~34KB) are heap-allocated lazily in startTls:
+    // plain connections never pay for them (nor touch those pages).
+    tls_buffers: ?*TlsBuffers = null,
     reader: *std.Io.Reader = undefined,
     writer: *std.Io.Writer = undefined,
     is_tls: bool = false,
@@ -278,13 +286,17 @@ pub const Conn = struct {
     name_buf: [20]u8 = undefined,
 
     cache: [max_statement_cache]?CacheEntry = @splat(null),
-    last_result_oids: [max_cached_columns]u32 = undefined,
+    mru_idx: ?usize = null,
     last_n_result: usize = 0,
     last_result_overflow: bool = true,
     last_result_formats: [max_cached_columns]u8 = undefined,
     last_exec_format_len: usize = 0,
     cache_clock: u64 = 0,
     cache_len: usize = 0,
+    // Backs encoded parameter bytes for one query at a time (reset with
+    // retain_capacity per render); allocations never move, unlike the
+    // encs/scratch lists that may reallocate while encoding.
+    param_arena: std.heap.ArenaAllocator,
     created_at_ns: i128 = 0,
     lifetime_limit_ns: ?u64 = null,
     idle_deadline_ns: ?i128 = null,
@@ -324,12 +336,13 @@ pub const Conn = struct {
     pub fn open(ctx: *const ConnCtx, host_idx: usize) errors.Error!*Conn {
         const gpa = ctx.gpa;
         const c = gpa.create(Conn) catch return error.OutOfMemory;
-        errdefer gpa.destroy(c);
+        errdefer c.destroy();
         c.* = .{
             .ctx = ctx,
             .io = ctx.io,
             .gpa = gpa,
             .diag_arena = std.heap.ArenaAllocator.init(gpa),
+            .param_arena = std.heap.ArenaAllocator.init(gpa),
             .host_idx = host_idx,
             .created_at_ns = nowNs(ctx.io),
         };
@@ -348,12 +361,14 @@ pub const Conn = struct {
     pub fn destroy(c: *Conn) void {
         if (c.stream) |s| s.close(c.io);
         if (c.tls_client) |t| c.gpa.destroy(t);
+        if (c.tls_buffers) |tb| c.gpa.destroy(tb);
         c.out.deinit(c.gpa);
         c.big.deinit(c.gpa);
         c.sql_buf.deinit(c.gpa);
         c.encs_buf.deinit(c.gpa);
         c.scratch.deinit(c.gpa);
         c.diag_arena.deinit();
+        c.param_arena.deinit();
         c.gpa.destroy(c);
     }
 
@@ -524,7 +539,10 @@ pub const Conn = struct {
             return error.TlsFailed;
         }
 
-        c.io.randomSecure(c.entropy[0..]) catch return error.Unexpected;
+        const tb = c.gpa.create(TlsBuffers) catch return error.OutOfMemory;
+        errdefer c.gpa.destroy(tb);
+
+        c.io.randomSecure(tb.entropy[0..]) catch return error.Unexpected;
 
         const verify_host = ssl_mode == .require or ssl_mode == .verify_full;
         const use_ca = have_ca;
@@ -544,14 +562,15 @@ pub const Conn = struct {
                     .lock = &ctx.tls.?.lock,
                     .bundle = &ctx.tls.?.bundle,
                 } } else .no_verification,
-                .write_buffer = &c.tls_wbuf,
-                .read_buffer = &c.tls_rbuf,
-                .entropy = &c.entropy,
+                .write_buffer = &tb.wbuf,
+                .read_buffer = &tb.rbuf,
+                .entropy = &tb.entropy,
                 .realtime_now = now.raw,
             },
         ) catch {
             return error.TlsFailed;
         };
+        c.tls_buffers = tb;
         c.tls_client = client_ptr;
         c.reader = &client_ptr.reader;
         c.writer = &client_ptr.writer;
@@ -560,38 +579,38 @@ pub const Conn = struct {
 
     fn startup(c: *Conn) errors.Error!void {
         const alloc = c.gpa;
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(alloc);
 
         const r = c.ctx.resolved;
+        // Build the startup packet directly in the out buffer (length patched
+        // afterwards) instead of assembling a temporary body list and copying.
+        const msg_start = c.out.items.len;
+        try c.out.appendNTimes(alloc, 0, 4);
+        var ver: [4]u8 = undefined;
+        std.mem.writeInt(u32, &ver, protocol_version, .big);
+        try c.out.appendSlice(alloc, &ver);
+
         const pairs = [_][]const u8{
             "user",             r.username,
             "database",         r.database,
             "application_name", r.application_name,
         };
         for (pairs) |p| {
-            try body.appendSlice(alloc, p);
-            try body.append(alloc, 0);
+            try c.out.appendSlice(alloc, p);
+            try c.out.append(alloc, 0);
         }
         for (r.parameters) |kv| {
             if (kv[0].len == 0 or kv[0].len > 64 or kv[1].len > 1024) return error.InvalidQuery;
             for (kv[0]) |ch| if (ch < 0x20) return error.InvalidQuery;
             for (kv[1]) |ch| if (ch < 0x20) return error.InvalidQuery;
-            try body.appendSlice(alloc, kv[0]);
-            try body.append(alloc, 0);
-            try body.appendSlice(alloc, kv[1]);
-            try body.append(alloc, 0);
+            try c.out.appendSlice(alloc, kv[0]);
+            try c.out.append(alloc, 0);
+            try c.out.appendSlice(alloc, kv[1]);
+            try c.out.append(alloc, 0);
         }
-        try body.append(alloc, 0);
+        try c.out.append(alloc, 0);
 
-        const total = 8 + body.items.len;
-        var head: [4]u8 = undefined;
-        std.mem.writeInt(u32, &head, @intCast(total), .big);
-        try c.out.appendSlice(alloc, &head);
-        var ver: [4]u8 = undefined;
-        std.mem.writeInt(u32, &ver, protocol_version, .big);
-        try c.out.appendSlice(alloc, &ver);
-        try c.out.appendSlice(alloc, body.items);
+        const total: u32 = @intCast(c.out.items.len - msg_start);
+        std.mem.writeInt(u32, c.out.items[msg_start..][0..4], total, .big);
         try c.flushOut();
 
         while (true) {
@@ -906,14 +925,20 @@ pub const Conn = struct {
     pub fn raiseError(c: *Conn, payload: []const u8) errors.Error {
         const prev_query = c.diagnostics.query;
         c.diagnostics = .{};
-        c.diagnostics.query = prev_query;
         errors.parseErrorFields(payload, c.diag_arena.allocator(), &c.diagnostics) catch {};
+        // Snapshot the query text only on the error path: until here it was
+        // borrowed from the caller's SQL buffer (zero copies per query).
+        c.diagnostics.query = c.diag_arena.allocator().dupe(u8, prev_query) catch "";
         return error.PgError;
     }
 
     pub fn setQueryContext(c: *Conn, sql: []const u8) void {
-        const a = c.diag_arena.allocator();
-        c.diagnostics.query = a.dupe(u8, sql) catch "";
+        // Borrowed, not copied: valid until the next render on this Conn and
+        // snapshotted by raiseError if the query actually fails. The SQL
+        // slice is still alive at every raiseError call site (exec paths
+        // raise before returning to the pool), and recordDiag copies the
+        // snapshot before the connection is reused.
+        c.diagnostics.query = sql;
     }
 
     pub fn copyDiagnostics(c: *Conn, arena: std.mem.Allocator) errors.Diagnostics {
@@ -929,7 +954,9 @@ pub const Conn = struct {
 
     pub fn dispatchNotice(c: *Conn, payload: []const u8) void {
         var notice = errors.Diagnostics{};
-        errors.parseErrorFields(payload, c.diag_arena.allocator(), &notice) catch return;
+        // Borrowed parse: the hook runs synchronously before the next read
+        // overwrites `payload`, so no arena copies are needed per NOTICE.
+        errors.parseErrorFieldsBorrowed(payload, &notice);
         if (c.ctx.on_notice) |hook| hook(c.ctx.on_notice_data, &notice);
     }
 
@@ -953,10 +980,10 @@ pub const Conn = struct {
         return c.cacheFind(name, oids) != null;
     }
 
-    pub fn cachedResultOids(c: *Conn, name: []const u8, oids: []const u32) ?[]const u32 {
+    pub fn cachedResultFormats(c: *Conn, name: []const u8, oids: []const u32) ?[]const u8 {
         const entry = c.cacheFind(name, oids) orelse return null;
         if (entry.n_result == unknown_result_cols) return null;
-        return entry.result_oids[0..entry.n_result];
+        return entry.result_formats[0..entry.n_result];
     }
 
     pub fn resultFormatsFor(c: *Conn, result_oids: []const u32) []const u8 {
@@ -965,26 +992,38 @@ pub const Conn = struct {
         return c.last_result_formats[0..nf];
     }
 
+    fn entryMatches(entry: *const CacheEntry, name: []const u8, oids: []const u32) bool {
+        if (!std.mem.eql(u8, &entry.name, name) or entry.n_oids != oids.len) return false;
+        for (oids, 0..) |o, i| {
+            if (entry.oids[i] != o) return false;
+        }
+        return true;
+    }
+
     fn cacheFind(c: *Conn, name: []const u8, oids: []const u32) ?*CacheEntry {
         if (name.len != 20 or oids.len > max_cached_params) return null;
+        // MRU shortcut: the overwhelmingly common case is the same statement
+        // executed repeatedly, which otherwise costs a linear scan per query.
+        if (c.mru_idx) |mi| {
+            if (mi < c.cache_len) {
+                if (c.cache[mi]) |*e| {
+                    if (entryMatches(e, name, oids)) {
+                        c.tickCache();
+                        e.lru = c.cache_clock;
+                        return e;
+                    }
+                }
+            }
+        }
         var idx = c.cache_len;
         while (idx > 0) {
             idx -= 1;
-            const slot = &c.cache[idx];
-            const entry = if (slot.*) |*e| e else continue;
-            if (std.mem.eql(u8, &entry.name, name) and entry.n_oids == oids.len) {
-                var match = true;
-                for (oids, 0..) |o, i| {
-                    if (entry.oids[i] != o) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    c.tickCache();
-                    entry.lru = c.cache_clock;
-                    return entry;
-                }
+            const entry = if (c.cache[idx]) |*e| e else continue;
+            if (entryMatches(entry, name, oids)) {
+                c.tickCache();
+                entry.lru = c.cache_clock;
+                c.mru_idx = idx;
+                return entry;
             }
         }
         return null;
@@ -1001,48 +1040,49 @@ pub const Conn = struct {
         return query.stmtNameForOids(base_name, oids_stack[0..encs.len], &c.name_buf);
     }
 
+    fn storeResultFormats(c: *Conn, entry: *CacheEntry) void {
+        if (c.last_result_overflow) {
+            entry.n_result = unknown_result_cols;
+        } else {
+            entry.n_result = @intCast(c.last_n_result);
+            @memcpy(entry.result_formats[0..c.last_n_result], c.last_result_formats[0..c.last_n_result]);
+        }
+    }
+
     fn cacheInsert(c: *Conn, name: []const u8, oids: []const u32) void {
         if (name.len != 20 or oids.len > max_cached_params) return;
-        c.tickCache();
+        // cacheFind ticks the clock and stamps the entry (and, via the MRU
+        // shortcut, usually finds in O(1) right after the caller's find).
         if (c.cacheFind(name, oids)) |existing| {
-            existing.lru = c.cache_clock;
-            if (c.last_result_overflow) {
-                existing.n_result = unknown_result_cols;
-            } else {
-                existing.n_result = @intCast(c.last_n_result);
-                for (c.last_result_oids[0..c.last_n_result], 0..) |o, i| existing.result_oids[i] = o;
-            }
+            c.storeResultFormats(existing);
             return;
         }
-        var slot: *CacheEntry = undefined;
+        c.tickCache();
+        var slot_idx: usize = undefined;
         if (c.cache_len < max_statement_cache) {
-            c.cache[c.cache_len] = .{ .name = undefined, .n_oids = 0, .oids = undefined, .lru = 0 };
-            slot = &c.cache[c.cache_len].?;
+            slot_idx = c.cache_len;
+            c.cache[slot_idx] = .{ .name = undefined, .n_oids = 0, .oids = undefined, .lru = 0 };
             c.cache_len += 1;
         } else {
             var oldest: u64 = std.math.maxInt(u64);
             var found = false;
-            for (c.cache[0..c.cache_len]) |*sl| {
+            for (c.cache[0..c.cache_len], 0..) |*sl, i| {
                 const entry = if (sl.*) |*e| e else continue;
                 if (!found or entry.lru < oldest) {
                     oldest = entry.lru;
-                    slot = entry;
+                    slot_idx = i;
                     found = true;
                 }
             }
             if (!found) return;
         }
-        const entry = slot;
+        const entry = &c.cache[slot_idx].?;
         @memcpy(&entry.name, name[0..20]);
         entry.n_oids = @intCast(oids.len);
         for (oids, 0..) |o, i| entry.oids[i] = o;
-        if (c.last_result_overflow) {
-            entry.n_result = unknown_result_cols;
-        } else {
-            entry.n_result = @intCast(c.last_n_result);
-            for (c.last_result_oids[0..c.last_n_result], 0..) |o, i| entry.result_oids[i] = o;
-        }
+        c.storeResultFormats(entry);
         entry.lru = c.cache_clock;
+        c.mru_idx = slot_idx;
     }
 
     pub fn writeParse(c: *Conn, name: []const u8, sql: []const u8, oids: []const u32) errors.Error!void {
@@ -1070,7 +1110,7 @@ pub const Conn = struct {
         c.endMessage();
     }
 
-    pub fn writeBind(c: *Conn, stmt_name: []const u8, encs: []const types.Enc, result_oids: ?[]const u32) errors.Error!void {
+    pub fn writeBind(c: *Conn, stmt_name: []const u8, encs: []const types.Enc, result_formats: ?[]const u8) errors.Error!void {
         try c.beginMessage(front.bind);
         try c.out.append(c.gpa, 0);
         try c.out.appendSlice(c.gpa, stmt_name);
@@ -1116,29 +1156,28 @@ pub const Conn = struct {
             }
         }
 
-        if (result_oids) |roids| {
-            var all_bin = true;
+        if (result_formats) |fmts| {
+            var all_bin = fmts.len > 0;
             var all_text = true;
-            for (roids) |o| {
-                const b = types.binResultOid(o);
-                all_bin = all_bin and b;
-                all_text = all_text and !b;
+            for (fmts) |f| {
+                if (f != 1) all_bin = false;
+                if (f != 0) all_text = false;
             }
-            if (all_bin and roids.len > 0) {
+            if (all_bin) {
                 std.mem.writeInt(u16, &b2, 1, .big);
                 try c.out.appendSlice(c.gpa, &b2);
                 std.mem.writeInt(u16, &b2, 1, .big);
                 try c.out.appendSlice(c.gpa, &b2);
-            } else if (all_text or roids.len == 0) {
+            } else if (all_text) {
                 std.mem.writeInt(u16, &b2, 1, .big);
                 try c.out.appendSlice(c.gpa, &b2);
                 std.mem.writeInt(u16, &b2, 0, .big);
                 try c.out.appendSlice(c.gpa, &b2);
             } else {
-                std.mem.writeInt(u16, &b2, @intCast(roids.len), .big);
+                std.mem.writeInt(u16, &b2, @intCast(fmts.len), .big);
                 try c.out.appendSlice(c.gpa, &b2);
-                for (roids) |o| {
-                    std.mem.writeInt(u16, &b2, if (types.binResultOid(o)) 1 else 0, .big);
+                for (fmts) |f| {
+                    std.mem.writeInt(u16, &b2, f, .big);
                     try c.out.appendSlice(c.gpa, &b2);
                 }
             }
@@ -1203,12 +1242,14 @@ pub const Conn = struct {
         c.sql_buf.clearRetainingCapacity();
         c.encs_buf.clearRetainingCapacity();
         c.scratch.clearRetainingCapacity();
+        _ = c.param_arena.reset(.retain_capacity);
         var rctx = query.RenderCtx{
             .gpa = c.gpa,
             .sql = &c.sql_buf,
             .encs = &c.encs_buf,
             .scratch = &c.scratch,
             .deny_unsafe = c.ctx.deny_unsafe,
+            .param_arena = &c.param_arena,
         };
         try query.renderQuery(&rctx, q, args);
         return c.sql_buf.items;
@@ -1217,10 +1258,12 @@ pub const Conn = struct {
     pub fn encodePositional(c: *Conn, args: anytype) errors.Error!void {
         c.encs_buf.clearRetainingCapacity();
         c.scratch.clearRetainingCapacity();
+        _ = c.param_arena.reset(.retain_capacity);
         var ectx = types.EncodeCtx{
             .gpa = c.gpa,
             .encs = &c.encs_buf,
             .scratch = &c.scratch,
+            .stable = c.param_arena.allocator(),
         };
         const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
         inline for (field_names) |name| {
@@ -1269,20 +1312,21 @@ pub const Conn = struct {
         if (want_prepare) cached_entry = c.cacheFind(name, oids);
         const cached = cached_entry != null;
 
-        var result_oids: ?[]const u32 = null;
+        var result_formats: ?[]const u8 = null;
         if (cached_entry) |e| {
             if (e.n_result != unknown_result_cols) {
-                result_oids = e.result_oids[0..e.n_result];
+                result_formats = e.result_formats[0..e.n_result];
             }
         }
         c.last_n_result = 0;
         c.last_result_overflow = true;
         var eo_mut = eo;
-        if (result_oids) |roids| {
-            const n = @min(roids.len, max_cached_columns);
-            for (roids[0..n], 0..) |o, i| c.last_result_formats[i] = if (types.binResultOid(o)) 1 else 0;
-            eo_mut.result_formats = c.last_result_formats[0..n];
-            c.last_exec_format_len = n;
+        if (result_formats) |fmts| {
+            // Copy into the Conn scratch buffer: cursor() reads the formats
+            // back from last_result_formats after the exec.
+            @memcpy(c.last_result_formats[0..fmts.len], fmts);
+            eo_mut.result_formats = c.last_result_formats[0..fmts.len];
+            c.last_exec_format_len = fmts.len;
         } else {
             eo_mut.result_formats = null;
             c.last_exec_format_len = 0;
@@ -1295,24 +1339,20 @@ pub const Conn = struct {
             try c.flushOut();
             try c.readQueryResults(.{ .sink = .none });
 
+            // noteResultOids filled last_result_formats from the Describe.
             if (!c.last_result_overflow and c.last_n_result > 0) {
-                result_oids = c.last_result_oids[0..c.last_n_result];
+                result_formats = c.last_result_formats[0..c.last_n_result];
+                eo_mut.result_formats = result_formats;
+                c.last_exec_format_len = c.last_n_result;
             } else {
-                result_oids = null;
-            }
-            if (result_oids) |roids| {
-                const nf = @min(roids.len, max_cached_columns);
-                for (roids[0..nf], 0..) |o, i| c.last_result_formats[i] = if (types.binResultOid(o)) 1 else 0;
-                eo_mut.result_formats = c.last_result_formats[0..nf];
-                c.last_exec_format_len = nf;
-            } else {
+                result_formats = null;
                 eo_mut.result_formats = null;
                 c.last_exec_format_len = 0;
             }
             c.cacheInsert(name, oids);
 
             try c.writeDescribeStatement(name);
-            try c.writeBind(name, encs, result_oids);
+            try c.writeBind(name, encs, result_formats);
             try c.writeExecute(eo.rows_limit);
             if (eo.use_sync) {
                 try c.writeSyncMessage();
@@ -1332,7 +1372,7 @@ pub const Conn = struct {
         if (eo.no_execute) {
             try c.writeSyncMessage();
         } else {
-            try c.writeBind(name, encs, result_oids);
+            try c.writeBind(name, encs, result_formats);
             try c.writeExecute(eo.rows_limit);
             if (eo.use_sync) {
                 try c.writeSyncMessage();
@@ -1444,8 +1484,24 @@ pub const Conn = struct {
     fn noteResultOids(c: *Conn, data: []const u8) void {
         c.last_n_result = 0;
         c.last_result_overflow = true;
-        const n = parseResultOids(data, c.last_result_oids[0..]);
-        if (n == 0) return;
+        // Stream the RowDescription into wire formats directly: the cache
+        // only needs format-per-column, not the OIDs themselves. Semantics
+        // match parseResultOids (0 columns or >max_cached_columns or a
+        // malformed message leave the result "unknown"/overflow).
+        if (data.len < 2) return;
+        const n = std.mem.readInt(u16, data[0..2], .big);
+        if (n == 0 or n > max_cached_columns) return;
+        var i: usize = 2;
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            const z = std.mem.indexOfScalarPos(u8, data, i, 0) orelse return;
+            i = z + 1;
+            if (i + 18 > data.len) return;
+            i += 4 + 2;
+            const type_oid = std.mem.readInt(u32, data[i..][0..4], .big);
+            c.last_result_formats[k] = if (types.binResultOid(type_oid)) 1 else 0;
+            i += 4 + 2 + 4 + 2;
+        }
         c.last_n_result = n;
         c.last_result_overflow = false;
     }

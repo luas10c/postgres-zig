@@ -133,7 +133,6 @@ pub const Enc = struct {
     oid: u32,
     format: u8,
     bytes: []const u8,
-    buf: [16]u8 = undefined,
     is_null: bool = false,
 };
 
@@ -221,12 +220,36 @@ pub const EncodeCtx = struct {
     encs: *std.ArrayList(Enc),
     scratch: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
+    /// Allocator for encoded parameter bytes that must stay valid while the
+    /// `encs`/`scratch` lists grow (an arena reset per query by the caller).
+    /// When null, bytes fall back to `scratch` slices, which are only stable
+    /// until the scratch list reallocates — production paths always set this.
+    stable: ?std.mem.Allocator = null,
 };
 
-fn appendEnc(ctx: *EncodeCtx, item: Enc, comptime n: usize) errors.Error!void {
-    const idx = ctx.encs.items.len;
-    try ctx.encs.append(ctx.gpa, item);
-    if (n > 0) ctx.encs.items[idx].bytes = ctx.encs.items[idx].buf[0..n];
+fn stableAlloc(ctx: *EncodeCtx, n: usize) errors.Error![]u8 {
+    if (ctx.stable) |a| return a.alloc(u8, n) catch return error.OutOfMemory;
+    const start = ctx.scratch.items.len;
+    ctx.scratch.appendNTimes(ctx.gpa, 0, n) catch return error.OutOfMemory;
+    return ctx.scratch.items[start..];
+}
+
+/// Copy a just-built scratch segment into stable storage (no-op copy in the
+/// scratch fallback path, where the segment already lives in `scratch`).
+fn finishStable(ctx: *EncodeCtx, scratch_start: usize) errors.Error![]const u8 {
+    const seg = ctx.scratch.items[scratch_start..];
+    if (ctx.stable) |a| {
+        const out = a.alloc(u8, seg.len) catch return error.OutOfMemory;
+        @memcpy(out, seg);
+        return out;
+    }
+    return seg;
+}
+
+fn appendBinary(ctx: *EncodeCtx, oid_: u32, n: usize) errors.Error![]u8 {
+    const bytes = try stableAlloc(ctx, n);
+    try ctx.encs.append(ctx.gpa, .{ .oid = oid_, .format = 1, .bytes = bytes });
+    return bytes;
 }
 
 fn encodeOid8(ctx: *EncodeCtx, v: anytype) errors.Error!void {
@@ -242,15 +265,13 @@ fn encodeOid8(ctx: *EncodeCtx, v: anytype) errors.Error!void {
             if (comptime i.signedness == .signed) {
                 if (v < 0) return error.InvalidValue;
             }
-            var item = Enc{ .oid = oid.oid8, .format = 1, .bytes = undefined };
-            std.mem.writeInt(u64, item.buf[0..8], @intCast(v), .big);
-            try appendEnc(ctx, item, 8);
+            const bytes = try appendBinary(ctx, oid.oid8, 8);
+            std.mem.writeInt(u64, bytes[0..8], @intCast(v), .big);
         },
         .comptime_int => {
             if (v < 0 or v > std.math.maxInt(u64)) return error.InvalidValue;
-            var item = Enc{ .oid = oid.oid8, .format = 1, .bytes = undefined };
-            std.mem.writeInt(u64, item.buf[0..8], @intCast(v), .big);
-            try appendEnc(ctx, item, 8);
+            const bytes = try appendBinary(ctx, oid.oid8, 8);
+            std.mem.writeInt(u64, bytes[0..8], @intCast(v), .big);
         },
         else => return error.TypeMismatch,
     }
@@ -271,36 +292,32 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
         },
         .null => try encs.append(gpa, .{ .oid = 0, .format = 0, .bytes = &.{}, .is_null = true }),
         .bool => {
-            var item = Enc{ .oid = oid.bool_, .format = 1, .bytes = undefined };
-            item.buf[0] = @intFromBool(value);
-            try appendEnc(ctx, item, 1);
+            const bytes = try appendBinary(ctx, oid.bool_, 1);
+            bytes[0] = @intFromBool(value);
         },
         .int => |i| {
             if (i.signedness == .signed) {
                 const int_oid: u32 = if (i.bits <= 16) oid.int2 else if (i.bits <= 32) oid.int4 else oid.int8;
-                var item = Enc{ .oid = int_oid, .format = 1, .bytes = undefined };
+                const bytes = try appendBinary(ctx, int_oid, oidLen(int_oid));
                 switch (oidLen(int_oid)) {
-                    2 => std.mem.writeInt(i16, item.buf[0..2], @intCast(value), .big),
-                    4 => std.mem.writeInt(i32, item.buf[0..4], @intCast(value), .big),
-                    else => std.mem.writeInt(i64, item.buf[0..8], @intCast(value), .big),
+                    2 => std.mem.writeInt(i16, bytes[0..2], @intCast(value), .big),
+                    4 => std.mem.writeInt(i32, bytes[0..4], @intCast(value), .big),
+                    else => std.mem.writeInt(i64, bytes[0..8], @intCast(value), .big),
                 }
-                try appendEnc(ctx, item, oidLen(int_oid));
             } else {
                 if (@as(u64, value) > std.math.maxInt(i64)) return error.InvalidValue;
-                var item = Enc{ .oid = oid.int8, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i64, item.buf[0..8], @intCast(value), .big);
-                try appendEnc(ctx, item, 8);
+                const bytes = try appendBinary(ctx, oid.int8, 8);
+                std.mem.writeInt(i64, bytes[0..8], @intCast(value), .big);
             }
         },
         .float => {
             const is_f32 = @typeInfo(T).float.bits <= 32;
-            var item = Enc{ .oid = if (is_f32) oid.float4 else oid.float8, .format = 1, .bytes = undefined };
             if (is_f32) {
-                std.mem.writeInt(u32, item.buf[0..4], @bitCast(@as(f32, @floatCast(value))), .big);
-                try appendEnc(ctx, item, 4);
+                const bytes = try appendBinary(ctx, oid.float4, 4);
+                std.mem.writeInt(u32, bytes[0..4], @bitCast(@as(f32, @floatCast(value))), .big);
             } else {
-                std.mem.writeInt(u64, item.buf[0..8], @bitCast(@as(f64, value)), .big);
-                try appendEnc(ctx, item, 8);
+                const bytes = try appendBinary(ctx, oid.float8, 8);
+                std.mem.writeInt(u64, bytes[0..8], @bitCast(@as(f64, value)), .big);
             }
         },
         .@"enum" => {
@@ -324,19 +341,16 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
                 } else if (p.child == Date) {
                     try encodeDate(ctx, value.*);
                 } else if (p.child == Time) {
-                    var item = Enc{ .oid = oid.time, .format = 1, .bytes = undefined };
-                    std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                    try appendEnc(ctx, item, 8);
+                    const bytes = try appendBinary(ctx, oid.time, 8);
+                    std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
                 } else if (p.child == Timestamp) {
-                    var item = Enc{ .oid = oid.timestamp, .format = 1, .bytes = undefined };
-                    std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                    try appendEnc(ctx, item, 8);
+                    const bytes = try appendBinary(ctx, oid.timestamp, 8);
+                    std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
                 } else if (p.child == Interval) {
-                    var item = Enc{ .oid = oid.interval, .format = 1, .bytes = undefined };
-                    std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                    std.mem.writeInt(i32, item.buf[8..12], value.days, .big);
-                    std.mem.writeInt(i32, item.buf[12..16], value.months, .big);
-                    try appendEnc(ctx, item, 16);
+                    const bytes = try appendBinary(ctx, oid.interval, 16);
+                    std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
+                    std.mem.writeInt(i32, bytes[8..12], value.days, .big);
+                    std.mem.writeInt(i32, bytes[12..16], value.months, .big);
                 } else if (p.child == Bytea) {
                     try encs.append(gpa, .{ .oid = oid.bytea, .format = 1, .bytes = value.bytes });
                 } else {
@@ -357,19 +371,16 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
             if (T == Date) {
                 try encodeDate(ctx, value);
             } else if (T == Time) {
-                var item = Enc{ .oid = oid.time, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                try appendEnc(ctx, item, 8);
+                const bytes = try appendBinary(ctx, oid.time, 8);
+                std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
             } else if (T == Timestamp) {
-                var item = Enc{ .oid = oid.timestamp, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                try appendEnc(ctx, item, 8);
+                const bytes = try appendBinary(ctx, oid.timestamp, 8);
+                std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
             } else if (T == Interval) {
-                var item = Enc{ .oid = oid.interval, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i64, item.buf[0..8], value.usec, .big);
-                std.mem.writeInt(i32, item.buf[8..12], value.days, .big);
-                std.mem.writeInt(i32, item.buf[12..16], value.months, .big);
-                try appendEnc(ctx, item, 16);
+                const bytes = try appendBinary(ctx, oid.interval, 16);
+                std.mem.writeInt(i64, bytes[0..8], value.usec, .big);
+                std.mem.writeInt(i32, bytes[8..12], value.days, .big);
+                std.mem.writeInt(i32, bytes[12..16], value.months, .big);
             } else if (T == Bytea) {
                 try encs.append(gpa, .{ .oid = oid.bytea, .format = 1, .bytes = value.bytes });
             } else if (comptime isTyped(T)) {
@@ -397,10 +408,17 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
                     encs.items[before].oid = value.oid;
                 }
             } else if (comptime isJsonWrapper(T)) {
-                const text = std.json.Stringify.valueAlloc(gpa, value.value, .{}) catch return error.OutOfMemory;
-                defer gpa.free(text);
-                try scratch.appendSlice(gpa, text);
-                try encs.append(gpa, .{ .oid = oid.json, .format = 0, .bytes = scratch.items[start..] });
+                if (ctx.stable) |a| {
+                    // Stringify straight into stable arena storage: zero extra
+                    // copies, reclaimed by the caller's per-query arena reset.
+                    const text = std.json.Stringify.valueAlloc(a, value.value, .{}) catch return error.OutOfMemory;
+                    try encs.append(gpa, .{ .oid = oid.json, .format = 0, .bytes = text });
+                } else {
+                    const text = std.json.Stringify.valueAlloc(gpa, value.value, .{}) catch return error.OutOfMemory;
+                    defer gpa.free(text);
+                    try scratch.appendSlice(gpa, text);
+                    try encs.append(gpa, .{ .oid = oid.json, .format = 0, .bytes = scratch.items[start..] });
+                }
             } else {
                 @compileError("unsupported struct parameter type: " ++ @typeName(T) ++ " (use pg.json(v), pg.typed(v, oid) or pass fields individually)");
             }
@@ -410,13 +428,11 @@ pub fn encodeParam(ctx: *EncodeCtx, value: anytype) errors.Error!void {
                 if (value > std.math.maxInt(i64) or value < std.math.minInt(i64)) {
                     @compileError("comptime_int parameter does not fit int8");
                 }
-                var item = Enc{ .oid = oid.int8, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i64, item.buf[0..8], value, .big);
-                try appendEnc(ctx, item, 8);
+                const bytes = try appendBinary(ctx, oid.int8, 8);
+                std.mem.writeInt(i64, bytes[0..8], value, .big);
             } else {
-                var item = Enc{ .oid = oid.int4, .format = 1, .bytes = undefined };
-                std.mem.writeInt(i32, item.buf[0..4], @intCast(value), .big);
-                try appendEnc(ctx, item, 4);
+                const bytes = try appendBinary(ctx, oid.int4, 4);
+                std.mem.writeInt(i32, bytes[0..4], @intCast(value), .big);
             }
         },
         .comptime_float => try encodeParam(ctx, @as(f64, value)),
@@ -458,9 +474,8 @@ fn oidLen(o: u32) usize {
 }
 
 fn encodeDate(ctx: *EncodeCtx, d: Date) errors.Error!void {
-    var item = Enc{ .oid = oid.date, .format = 1, .bytes = undefined };
-    std.mem.writeInt(i32, item.buf[0..4], d.days, .big);
-    try appendEnc(ctx, item, 4);
+    const bytes = try appendBinary(ctx, oid.date, 4);
+    std.mem.writeInt(i32, bytes[0..4], d.days, .big);
 }
 
 fn encodeArray(ctx: *EncodeCtx, slice: anytype, elem_oid: u32) errors.Error!void {
@@ -509,7 +524,7 @@ fn encodeArray(ctx: *EncodeCtx, slice: anytype, elem_oid: u32) errors.Error!void
             try ctx.scratch.appendSlice(gpa, bytes);
         }
     }
-    try ctx.encs.append(gpa, .{ .oid = arrayOid(elem_oid), .format = 1, .bytes = ctx.scratch.items[start..] });
+    try ctx.encs.append(gpa, .{ .oid = arrayOid(elem_oid), .format = 1, .bytes = try finishStable(ctx, start) });
 }
 
 fn encodeElemBytes(comptime E: type, elem_oid: u32, elem: E, buf: *[16]u8) errors.Error![]const u8 {
@@ -628,7 +643,7 @@ fn encodeArrayTextLiteral(ctx: *EncodeCtx, slice: anytype) errors.Error!void {
         }
     }
     try ctx.scratch.append(gpa, '}');
-    try ctx.encs.append(gpa, .{ .oid = 0, .format = 0, .bytes = ctx.scratch.items[start..] });
+    try ctx.encs.append(gpa, .{ .oid = 0, .format = 0, .bytes = try finishStable(ctx, start) });
 }
 
 fn appendArrayElemText(ctx: *EncodeCtx, elem: anytype) errors.Error!void {
@@ -1026,26 +1041,45 @@ pub fn parseArrayLiteral(arena: std.mem.Allocator, bytes: []const u8, elem_oid: 
         if (inner[i] == '"') {
             const qstart = i + 1;
             var j = qstart;
-            var buf = std.ArrayList(u8).empty;
-            errdefer buf.deinit(arena);
+            var esc_at: ?usize = null;
             while (j < inner.len) {
                 if (inner[j] == '\\' and j + 1 < inner.len) {
-                    try buf.append(arena, inner[j + 1]);
+                    if (esc_at == null) esc_at = j;
                     j += 2;
                 } else if (inner[j] == '"') {
                     if (j + 1 < inner.len and inner[j + 1] == '"') {
-                        try buf.append(arena, '"');
+                        if (esc_at == null) esc_at = j;
                         j += 2;
                         continue;
                     }
                     break;
                 } else {
-                    try buf.append(arena, inner[j]);
                     j += 1;
                 }
             }
             if (j >= inner.len) return error.InvalidValue;
-            raw = buf.items;
+            if (esc_at == null) {
+                // Fast path (common case): no escapes, borrow the slice.
+                // decodeText either parses it immediately or dupes it.
+                raw = inner[qstart..j];
+            } else {
+                var buf = std.ArrayList(u8).empty;
+                errdefer buf.deinit(arena);
+                var k = qstart;
+                while (k < j) {
+                    if (inner[k] == '\\' and k + 1 < j) {
+                        try buf.append(arena, inner[k + 1]);
+                        k += 2;
+                    } else if (inner[k] == '"' and k + 1 < j and inner[k + 1] == '"') {
+                        try buf.append(arena, '"');
+                        k += 2;
+                    } else {
+                        try buf.append(arena, inner[k]);
+                        k += 1;
+                    }
+                }
+                raw = buf.items;
+            }
             i = j + 1;
         } else {
             const cend = std.mem.indexOfScalarPos(u8, inner, i, ',') orelse inner.len;

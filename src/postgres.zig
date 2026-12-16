@@ -191,13 +191,16 @@ pub const Postgres = struct {
             .secret_len = c.secret_len,
             .deadline_ns = @as(i128, std.Io.Timestamp.now(self.io, .real).nanoseconds) + @as(i128, @intCast(t)),
         };
-        const th = std.Thread.spawn(.{}, Watchdog.run, .{&wd}) catch return error.Unexpected;
+        // Async watchdog on the caller's Io (thread-pool backed) instead of
+        // a fresh OS thread per timed query: it sleeps once until the
+        // deadline — no 2ms polling loop and no join latency after the exec.
+        var group: std.Io.Group = .init;
+        group.async(self.io, Watchdog.run, .{&wd});
         var exec_err: ?errors.Error = null;
         c.execQuery(q, args, eo) catch |e| {
             exec_err = e;
         };
-        wd.done.store(true, .seq_cst);
-        th.join();
+        group.cancel(self.io);
         if (wd.fired and c.diagnostics.isQueryCanceled()) return error.Timeout;
         if (exec_err) |e| return e;
         return null;
@@ -407,14 +410,12 @@ pub const Postgres = struct {
             const encs_src = c.encs_buf.items;
             const encs_copy = sa.alloc(types.Enc, encs_src.len) catch return error.OutOfMemory;
             const oids_copy = sa.alloc(u32, encs_src.len) catch return error.OutOfMemory;
-            const scratch_start = c.scratch.items.ptr;
+            // Encoded bytes live in the Conn param arena (reset by the next
+            // render), so stage a private copy of every non-empty payload.
             for (encs_src, 0..) |e, k| {
                 encs_copy[k] = e;
                 oids_copy[k] = e.oid;
-                const p_int = @intFromPtr(e.bytes.ptr);
-                if (e.bytes.len > 0 and p_int >= @intFromPtr(scratch_start) and
-                    p_int + e.bytes.len <= @intFromPtr(scratch_start) + c.scratch.items.len)
-                {
+                if (e.bytes.len > 0) {
                     encs_copy[k].bytes = sa.dupe(u8, e.bytes) catch return error.OutOfMemory;
                 }
             }
@@ -438,8 +439,8 @@ pub const Postgres = struct {
                 try c.writeParse(it.name, it.sql, it.oids);
             }
             try c.writeDescribeStatement(it.name);
-            const result_oids: ?[]const u32 = if (cached_flags[i]) c.cachedResultOids(it.name, it.oids) else null;
-            try c.writeBind(it.name, it.encs, result_oids);
+            const result_formats: ?[]const u8 = if (cached_flags[i]) c.cachedResultFormats(it.name, it.oids) else null;
+            try c.writeBind(it.name, it.encs, result_formats);
             try c.writeExecute(0);
         }
         try c.writeSyncMessage();
@@ -456,7 +457,7 @@ pub const Postgres = struct {
             var sink = conn_mod.RowsSink.init(results[i].arena(), self.max_result_bytes);
             var eo = conn_mod.Conn.ExecOptions{ .sink = .{ .rows = &sink } };
             if (cached_flags[i]) {
-                if (c.cachedResultOids(it.name, it.oids)) |roids| eo.result_formats = c.resultFormatsFor(roids);
+                if (c.cachedResultFormats(it.name, it.oids)) |fmts| eo.result_formats = fmts;
             }
             try c.readStatement(eo);
             try self.fillResult(c, &sink, &results[i]);
@@ -471,6 +472,7 @@ pub const Postgres = struct {
     }
 
     pub fn begin(self: *Postgres, opts: []const u8) errors.Error!Tx {
+        if (opts.len > 0) try validateBeginOpts(opts);
         const c = try self.pool.acquire();
         var buf: [128]u8 = undefined;
         const sql = if (opts.len == 0)
@@ -643,22 +645,58 @@ const Watchdog = struct {
     secret_key: [256]u8,
     secret_len: usize,
     deadline_ns: i128,
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fired: bool = false,
 
-    fn run(wd: *Watchdog) void {
-        while (true) {
-            if (wd.done.load(.acquire)) return;
-            const now: i128 = @as(i128, std.Io.Timestamp.now(wd.conn_ctx.io, .real).nanoseconds);
-            if (!wd.fired and now >= wd.deadline_ns) {
-                wd.fired = true;
-                conn_mod.sendCancelRequest(wd.conn_ctx, wd.host_idx, wd.pid, wd.secret_key[0..wd.secret_len]) catch {};
-            }
-            if (now >= wd.deadline_ns + 30 * std.time.ns_per_s) return;
-            wd.io.sleep(std.Io.Duration.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+    fn run(wd: *Watchdog) std.Io.Cancelable!void {
+        const now: i128 = @as(i128, std.Io.Timestamp.now(wd.conn_ctx.io, .real).nanoseconds);
+        const remaining = wd.deadline_ns - now;
+        if (remaining > 0) {
+            const d: u64 = @intCast(@min(remaining, @as(i128, std.math.maxInt(u64))));
+            // Canceled by group.cancel() when the exec finishes first.
+            try wd.io.sleep(std.Io.Duration.fromNanoseconds(d), .awake);
         }
+        wd.fired = true;
+        conn_mod.sendCancelRequest(wd.conn_ctx, wd.host_idx, wd.pid, wd.secret_key[0..wd.secret_len]) catch {};
     }
 };
+
+/// `BEGIN <opts>` is sent through the simple-query protocol, where a stray
+/// `;` would stack statements. Restrict opts to the transaction-mode keyword
+/// vocabulary (combinations are still validated by the server).
+fn validateBeginOpts(opts: []const u8) errors.Error!void {
+    const allowed = [_][]const u8{
+        "WORK",         "TRANSACTION", "ISOLATION",   "LEVEL",
+        "READ",         "COMMITTED",   "UNCOMMITTED", "REPEATABLE",
+        "SERIALIZABLE", "ONLY",        "WRITE",       "DEFERRABLE",
+        "NOT",
+    };
+    if (opts.len == 0 or opts.len > 100) return error.InvalidQuery;
+    var it = std.mem.tokenizeAny(u8, opts, " \t,");
+    var any = false;
+    while (it.next()) |tok| {
+        any = true;
+        var ok = false;
+        inline for (allowed) |word| {
+            if (std.ascii.eqlIgnoreCase(tok, word)) ok = true;
+        }
+        if (!ok) return error.InvalidQuery;
+    }
+    if (!any) return error.InvalidQuery;
+}
+
+test "validateBeginOpts allows transaction modes, rejects injection" {
+    try validateBeginOpts("READ ONLY");
+    try validateBeginOpts("ISOLATION LEVEL SERIALIZABLE, READ ONLY");
+    try validateBeginOpts("work");
+    try validateBeginOpts("NOT DEFERRABLE");
+
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts("READ ONLY; DROP TABLE t"));
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts("READ ONLY -- comment"));
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts("'"));
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts("*/"));
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts(""));
+    try std.testing.expectError(error.InvalidQuery, validateBeginOpts("READ ONLY /* comment */"));
+}
 
 pub const Tx = struct {
     pg: *Postgres,
@@ -749,9 +787,12 @@ pub const Tx = struct {
     }
 
     pub fn savepoint(self: *Tx, name: []const u8) errors.Error!Savepoint {
-        try qb.validateIdent(name);
-        var buf: [96]u8 = undefined;
-        const sql = std.fmt.bufPrint(&buf, "SAVEPOINT {s}", .{name}) catch return error.InvalidIdent;
+        // Quote (never interpolate raw): a name like `x; DROP TABLE t` must
+        // stay a single identifier in the simple-query protocol.
+        var qbuf: [160]u8 = undefined;
+        const quoted = qb.quoteIdentInto(&qbuf, name) catch return error.InvalidIdent;
+        var buf: [192]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf, "SAVEPOINT {s}", .{quoted}) catch return error.InvalidIdent;
         try self.conn.execSimple(sql, .{});
         return .{ .tx = self, .name = self.pg.gpa.dupe(u8, name) catch return error.OutOfMemory };
     }
@@ -788,14 +829,18 @@ pub const Savepoint = struct {
     name: []const u8,
 
     pub fn rollback(self: *Savepoint) errors.Error!void {
-        var buf: [128]u8 = undefined;
-        const sql = std.fmt.bufPrint(&buf, "ROLLBACK TO SAVEPOINT {s}", .{self.name}) catch return error.InvalidIdent;
+        var qbuf: [160]u8 = undefined;
+        const quoted = qb.quoteIdentInto(&qbuf, self.name) catch return error.InvalidIdent;
+        var buf: [192]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf, "ROLLBACK TO SAVEPOINT {s}", .{quoted}) catch return error.InvalidIdent;
         try self.tx.conn.execSimple(sql, .{});
     }
 
     pub fn release(self: *Savepoint) errors.Error!void {
-        var buf: [128]u8 = undefined;
-        const sql = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT {s}", .{self.name}) catch return error.InvalidIdent;
+        var qbuf: [160]u8 = undefined;
+        const quoted = qb.quoteIdentInto(&qbuf, self.name) catch return error.InvalidIdent;
+        var buf: [192]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT {s}", .{quoted}) catch return error.InvalidIdent;
         try self.tx.conn.execSimple(sql, .{});
         if (self.name.len > 0) self.tx.pg.gpa.free(self.name);
         self.name = "";

@@ -61,7 +61,7 @@ pub const Pool = struct {
                 const c = p.connectAny() catch |e| {
                     p.mutex.lockUncancelable(p.io);
                     p.total -= 1;
-                    if (p.waiters > 0) p.cond.signal(p.io);
+                    p.cond.broadcast(p.io);
                     return e;
                 };
                 p.mutex.lockUncancelable(p.io);
@@ -78,6 +78,7 @@ pub const Pool = struct {
         p.mutex.lockUncancelable(p.io);
         if (p.closing or c.isExpired()) {
             p.total -= 1;
+            p.cond.broadcast(p.io);
             p.mutex.unlock(p.io);
             c.destroy();
             return;
@@ -99,7 +100,7 @@ pub const Pool = struct {
     pub fn discard(p: *Pool, c: *Conn) void {
         p.mutex.lockUncancelable(p.io);
         p.total -= 1;
-        if (p.waiters > 0) p.cond.signal(p.io);
+        p.cond.broadcast(p.io);
         p.mutex.unlock(p.io);
         c.destroy();
     }
@@ -196,17 +197,28 @@ pub const Pool = struct {
             p.total -= 1;
             c.destroy();
         }
+        // Wake acquire() waiters so they observe `closing` immediately.
+        p.cond.broadcast(p.io);
         const deadline: ?i128 = if (timeout_ns) |t| nowNs(p.io) + @as(i128, @intCast(t)) else null;
+        // Block on the condition (signaled whenever `total` drops) instead
+        // of polling the mutex every millisecond.
         while (p.total > 0) {
             if (deadline) |d| {
-                if (nowNs(p.io) >= d) {
+                const now = nowNs(p.io);
+                if (now >= d) {
                     p.mutex.unlock(p.io);
                     return error.ConnectionDestroyed;
                 }
+                const remaining: u64 = @intCast(@min(d - now, @as(i128, std.math.maxInt(u64))));
+                const old = p.io.swapCancelProtection(.blocked);
+                p.cond.waitTimeout(p.io, &p.mutex, .{ .duration = .{ .raw = .fromNanoseconds(@as(i96, remaining)), .clock = .real } }) catch |e| switch (e) {
+                    error.Timeout => {},
+                    error.Canceled => unreachable,
+                };
+                _ = p.io.swapCancelProtection(old);
+            } else {
+                p.cond.waitUncancelable(p.io, &p.mutex);
             }
-            p.mutex.unlock(p.io);
-            p.io.sleep(std.Io.Duration.fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
-            p.mutex.lockUncancelable(p.io);
         }
         p.mutex.unlock(p.io);
     }

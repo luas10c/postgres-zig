@@ -26,3 +26,14 @@ test "parseErrorFields reads every field and tolerates truncation" {
     try parseErrorFields("\x00Mignored\x00", a, &d3);
     try testing.expectEqualStrings("", d3.message);
 }
+
+test "parseErrorFieldsBorrowed slices into the payload without allocating" {
+    const payload = "SNOTICE\x00C42501\x00Mdenied\x00Zunknown\x00\x00";
+    var d = Diagnostics{};
+    errors.parseErrorFieldsBorrowed(payload, &d);
+    try std.testing.expectEqualStrings("NOTICE", d.severity);
+    try std.testing.expectEqualStrings("42501", d.code);
+    try std.testing.expectEqualStrings("denied", d.message);
+    // Borrowed: field storage aliases the payload bytes (offset of "42501").
+    try std.testing.expectEqual(@intFromPtr(payload.ptr) + 9, @intFromPtr(d.code.ptr));
+}

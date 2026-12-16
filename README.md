@@ -56,7 +56,7 @@ pub fn main() !void {
 }
 ```
 
-Sem URL, as variáveis de ambiente do `psql` são usadas (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, ...).
+Sem URL, as variáveis de ambiente do `psql` são usadas (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, ...). Precedência: campos explícitos de `Options` > URL > ambiente > padrão (`localhost:5432`).
 
 ## Queries
 
@@ -240,9 +240,18 @@ var db = try postgres(io, gpa, .{
 });
 ```
 
-Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor. O mecanismo channel-binding `SCRAM-SHA-256-PLUS` ainda não é implementado; a conexão negocia `SCRAM-SHA-256` quando oferecido. Autenticação OAuth (PG17+) não é implementada. A seleção de certificado por SNI no servidor (PG19+) só funciona com `sslmode=require`/`verify_full` — a API TLS do Zig acopla o SNI à verificação de hostname, ausente em `prefer`/`verify_ca`. MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`.
+Notas de segurança: `sslmode=require` **sempre** verifica certificado + hostname (sem o footgun histórico do Node); SCRAM-SHA-256 com verificação obrigatória da assinatura do servidor e teto de 1M de iterações PBKDF2 (um servidor malicioso não pode impor trabalho arbitrário no handshake). O mecanismo channel-binding `SCRAM-SHA-256-PLUS` ainda não é implementado; a conexão negocia `SCRAM-SHA-256` quando oferecido. Autenticação OAuth (PG17+) não é implementada. A seleção de certificado por SNI no servidor (PG19+) só funciona com `sslmode=require`/`verify_full` — a API TLS do Zig acopla o SNI à verificação de hostname, ausente em `prefer`/`verify_ca`. MD5/cleartext exigem opt-in explícito; parâmetros nunca entram no `Diagnostics`. Trechos enviados pelo protocolo simples que montam SQL a partir de valores runtime são validados: opções de `BEGIN` passam por allowlist de palavras-chave e nomes de savepoint são sempre citados como identificadores.
 
 `connect_timeout` limita o estabelecimento de conexões TCP/IP. A API de socket Unix do Zig não expõe timeout de conexão; conexões por socket Unix não recebem esse limite.
+
+## Pegada de recursos
+
+Projetado para caber em pools grandes e processos pequenos:
+
+- **~80KB de struct por conexão** (buffers de socket de 16KB, cache de statements compacto com formatos `u8` por coluna em vez de OIDs `u32`, buffers TLS de ~34KB alocados **somente** quando a conexão usa TLS); o teto real de memória é governado por `max`, `max_message_bytes` e `max_result_bytes`.
+- **Zero alocação no caminho quente após o warmup**: buffers de SQL/parâmetros reusados por conexão, arena de parâmetros resetada por query (bytes encodados estáveis sem malloc por parâmetro, inclusive JSON serializado direto na arena), diagnóstico copiado só quando uma query realmente falha e `NOTICE`s parseados sem cópia.
+- **Sem thread por query**: o watchdog de `query_timeout` roda como task assíncrona no `Io` do chamador (um único sleep até o deadline); o encerramento do pool espera por condição com timeout, sem polling.
+- Cache de statements com atalho MRU (statement repetido é O(1)); o restante é limitado por `max_message_bytes`/`max_result_bytes` contra servidores hostis.
 
 ## Tipos PostgreSQL ↔ Zig
 

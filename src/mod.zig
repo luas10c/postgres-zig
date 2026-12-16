@@ -84,4 +84,5 @@ test {
     _ = @import("query.zig");
     _ = @import("result.zig");
     _ = @import("scram.zig");
+    _ = @import("postgres.zig");
 }

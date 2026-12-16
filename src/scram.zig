@@ -5,6 +5,7 @@ const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const mechanism = "SCRAM-SHA-256";
+pub const max_iterations: u32 = 1_000_000;
 pub const nonce_raw_len = 18;
 pub const nonce_b64_len = 24;
 
@@ -90,7 +91,9 @@ fn parseServerFirst(b: *Buffers, msg: []const u8) errors.Error!ServerFirst {
             else => {},
         }
     }
-    if (nonce.len == 0 or salt_b64.len == 0 or iter == 0 or iter > 10_000_000) return error.InvalidScramMessage;
+    // Cap PBKDF2 work a (malicious or compromised) server can demand in one
+    // handshake; legitimate PostgreSQL defaults are far below this.
+    if (nonce.len == 0 or salt_b64.len == 0 or iter == 0 or iter > max_iterations) return error.InvalidScramMessage;
 
     var nonce_b64: [nonce_b64_len]u8 = undefined;
     const nonce_s = std.base64.standard.Encoder.encode(&nonce_b64, &b.nonce);
